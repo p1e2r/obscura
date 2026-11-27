@@ -71,7 +71,9 @@ fn handle(req: Request, shared_arc: Arc<Shared>) {
             dcc_slc(shared, get("slc"), get("param1"), get("param2"))
         }
         (Method::Get, "") => html(STATUS_PAGE),
-        (Method::Get, "/liveview.jpg") | (Method::Get, "/api/liveview.jpg") => liveview_jpg(shared),
+        (Method::Get, "/liveview.jpg") | (Method::Get, "/api/liveview.jpg") => {
+            liveview_jpg(shared, get("after").parse().ok())
+        }
         (Method::Get, p) if p.starts_with("/image/") => image(shared, &p["/image/".len()..]),
 
         // ---------- native ----------
@@ -252,12 +254,18 @@ fn find_setting(shared: &Shared, name: &str) -> Option<obscura::Setting> {
 
 // ---------- live view ----------
 
-fn liveview_jpg(shared: &Shared) -> Resp {
+/// One live view frame. `?after=<n>` waits (up to 1.5 s) for a frame newer than frame number n, so a
+/// client can ask again straight after each frame and get every new one as soon as it exists, with no
+/// fixed delay (lower latency than polling). The frame number comes back in `X-Frame`.
+fn liveview_jpg(shared: &Shared, after: Option<u64>) -> Resp {
     shared.want_live_view();
     // freshest frame if recent; otherwise wait for one
-    let f = shared.next_frame(None, Duration::from_millis(1500));
+    let f = shared.next_frame(after, Duration::from_millis(1500));
     match f {
-        Some((_, data)) => jpeg(data.to_vec()).with_header(hdr("Cache-Control", "no-store")),
+        Some((n, data)) => jpeg(data.to_vec())
+            .with_header(hdr("Cache-Control", "no-store"))
+            .with_header(hdr("X-Frame", &n.to_string()))
+            .with_header(hdr("Access-Control-Expose-Headers", "X-Frame")),
         None => err(503, "no live view yet"),
     }
 }

@@ -461,17 +461,23 @@ impl Service {
 
     fn save(&self, photo: obscura::Photo) -> obscura::Result<Captured> {
         let ext = if photo.is_jpeg() { "jpg" } else { "cr3" };
-        let stem = std::path::Path::new(&photo.name)
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("IMG")
-            .to_owned();
+        // only a clean stem goes into the file name (a junk name from the camera made Windows refuse
+        // the file: "The filename, directory name, or volume label syntax is incorrect", os error 123)
+        let stem = obscura::canon::camera::clean_file_name(&photo.name)
+            .and_then(|n| n.rsplit_once('.').map(|(s, _)| s.to_owned()).or(Some(n)))
+            .unwrap_or_else(|| "IMG".to_owned());
         let file_name = format!("{}_{}.{ext}", timestamp(), stem);
-        std::fs::create_dir_all(&self.cfg.photos_dir)?;
         let path = self.cfg.photos_dir.join(&file_name);
-        std::fs::write(&path, &photo.data)?;
-        if let Some(raw) = &photo.raw {
-            std::fs::write(path.with_extension("cr3"), raw)?;
+        // the copy in the photos folder is a convenience: if it can't be written (disk full, bad
+        // folder, ...) the photo still goes to the app, and the camera is not dropped
+        let write = std::fs::create_dir_all(&self.cfg.photos_dir)
+            .and_then(|_| std::fs::write(&path, &photo.data))
+            .and_then(|_| match &photo.raw {
+                Some(raw) => std::fs::write(path.with_extension("cr3"), raw),
+                None => Ok(()),
+            });
+        if let Err(e) = write {
+            log::warn!("could not save {} in {}: {e} (the photo still went to the app)", file_name, self.cfg.photos_dir.display());
         }
         Ok(Captured {
             file_name,

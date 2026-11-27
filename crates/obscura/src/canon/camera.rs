@@ -721,11 +721,10 @@ impl Camera {
             (None, None) => return Err(Error::Capture("empty download".into())),
         };
         let (width, height) = jpeg_size(&data).unwrap_or((0, 0));
-        let name = if o.name.is_empty() {
-            format!("capture_{}.jpg", unix_time())
-        } else {
-            o.name.clone()
-        };
+        // the camera's own file name (IMG_1234.JPG); some cameras/firmwares send junk here over the
+        // Windows camera driver, so only a clean name is kept
+        let name = clean_file_name(&o.name)
+            .unwrap_or_else(|| format!("capture_{}.{}", unix_time(), if o.format == 0xB108 { "cr3" } else { "jpg" }));
         log::info!(
             "captured {name}: {width}x{height}, {} KB in {:?}",
             data.len() / 1024,
@@ -1216,3 +1215,38 @@ mod tests {
         assert_eq!(match_value(k, &[], "5200"), Some(5200));
     }
 }
+
+/// A camera file name that is safe on every system: letters, digits, `_`, `-` and one dot
+/// (e.g. `IMG_1234.JPG`), or `None` when the camera sent something unusable.
+pub fn clean_file_name(name: &str) -> Option<String> {
+    let name = name.trim_matches(char::from(0)).trim();
+    if name.is_empty() || name.len() > 64 {
+        return None;
+    }
+    if !name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')) {
+        return None;
+    }
+    let (stem, ext) = name.rsplit_once('.').unwrap_or((name, ""));
+    if stem.is_empty() || stem.contains('.') || ext.len() > 5 {
+        return None;
+    }
+    Some(name.to_owned())
+}
+
+#[cfg(test)]
+mod file_name_tests {
+    use super::clean_file_name;
+    #[test]
+    fn keeps_normal_names() {
+        assert_eq!(clean_file_name("IMG_0001.JPG").as_deref(), Some("IMG_0001.JPG"));
+        assert_eq!(clean_file_name("IMG_0001.JPG\u{0}").as_deref(), Some("IMG_0001.JPG"));
+        assert_eq!(clean_file_name("capture_17.cr3").as_deref(), Some("capture_17.cr3"));
+    }
+    #[test]
+    fn drops_junk() {
+        for bad in ["", "\u{1}\u{2}", "\u{fffd}\u{fffd}", "a/b.jpg", "..\\x.jpg", "C:x.jpg", "IMG?.JPG", "a b.jpg", ".jpg", "x.toolongext"] {
+            assert_eq!(clean_file_name(bad), None, "{bad:?}");
+        }
+    }
+}
+
