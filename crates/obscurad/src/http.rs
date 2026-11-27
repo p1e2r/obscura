@@ -1,0 +1,433 @@
+//! HTTP API.
+//!
+//! Two dialects on one port:
+//! * digiCamControl's web server API (`/?CMD=Capture`, `/?slc=get&param1=…`,
+//!   `/liveview.jpg`, `/image/<name>`), so apps written for digiCamControl —
+//!   like the photobooth — work without changes.
+//! * A native JSON API under `/api/`.
+
+use std::io::{Cursor, Read};
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::json;
+use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
+
+use crate::service::Shared;
+
+type Resp = Response<Box<dyn Read + Send>>;
+
+pub fn serve(shared: Arc<Shared>, bind: &str, port: u16) -> std::io::Result<()> {
+    let addr = format!("{bind}:{port}");
+    let server = Server::http(&addr)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::AddrInUse, format!("{addr}: {e}")))?;
+    log::info!("HTTP API on http://{addr}");
+    std::thread::Builder::new()
+        .name("http".into())
+        .spawn(move || {
+            for req in server.incoming_requests() {
+                let shared = shared.clone();
+                std::thread::spawn(move || handle(req, shared));
+            }
+        })?;
+    Ok(())
+}
+
+fn handle(req: Request, shared_arc: Arc<Shared>) {
+    let shared: &Shared = &shared_arc;
+    let url = req.url().to_owned();
+    let (path, query) = url.split_once('?').unwrap_or((&url, ""));
+    let q = parse_query(query);
+    let get = |k: &str| {
+        q.iter()
+            .find(|(a, _)| a.eq_ignore_ascii_case(k))
+            .map(|(_, b)| b.as_str())
+            .unwrap_or("")
+    };
+    let path = path.trim_end_matches('/').to_owned();
+    let method = req.method().clone();
+
+    if method == Method::Options {
+        let _ = req.respond(with_cors(Response::empty(204).boxed()));
+        return;
+    }
+    // MJPEG streams take over the request
+    if path == "/api/liveview.mjpg" || path == "/liveview.mjpg" {
+        stream_mjpeg(req, shared_arc.clone());
+        return;
+    }
+
+    let mut req = req;
+    let body = {
+        let mut s = String::new();
+        let _ = req.as_reader().take(1 << 20).read_to_string(&mut s);
+        s
+    };
+
+    let resp: Resp = match (method, path.as_str()) {
+        // ---------- digiCamControl compatible ----------
+        (Method::Get, "") if !get("CMD").is_empty() => dcc_cmd(shared, get("CMD")),
+        (Method::Get, "") if !get("slc").is_empty() => {
+            dcc_slc(shared, get("slc"), get("param1"), get("param2"))
+        }
+        (Method::Get, "") => html(STATUS_PAGE),
+        (Method::Get, "/liveview.jpg") | (Method::Get, "/api/liveview.jpg") => liveview_jpg(shared),
+        (Method::Get, p) if p.starts_with("/image/") => image(shared, &p["/image/".len()..]),
+
+        // ---------- native ----------
+        (Method::Get, "/api/status") => json_resp(200, &shared.status()),
+        (Method::Get, "/api/settings") => json_resp(200, &shared.status().settings),
+        (Method::Get, p) if p.starts_with("/api/settings/") => {
+            let key = decode(&p["/api/settings/".len()..]);
+            match shared
+                .status()
+                .settings
+                .into_iter()
+                .find(|s| s.key == key || format!("0x{:04x}", s.code) == key)
+            {
+                Some(s) => json_resp(200, &s),
+                None => err(404, &format!("unknown setting {key}")),
+            }
+        }
+        (Method::Put | Method::Post, p) if p.starts_with("/api/settings/") => {
+            let key = decode(&p["/api/settings/".len()..]);
+            let value = value_from(&body).unwrap_or_else(|| get("value").to_owned());
+            match shared.set_blocking(&key, &value) {
+                Ok(s) => json_resp(200, &s),
+                Err(e) => err(400, &e),
+            }
+        }
+        (Method::Put | Method::Post, "/api/settings") => {
+            // {"iso":"400","shutter":"1/125"}: applied in order, results per key
+            let map: serde_json::Map<String, serde_json::Value> =
+                serde_json::from_str(&body).unwrap_or_default();
+            let mut out = serde_json::Map::new();
+            for (k, v) in map {
+                let v = v
+                    .as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| v.to_string());
+                out.insert(
+                    k.clone(),
+                    match shared.set_blocking(&k, &v) {
+                        Ok(s) => json!({"ok": true, "value": s.value}),
+                        Err(e) => json!({"ok": false, "error": e}),
+                    },
+                );
+            }
+            json_resp(200, &out)
+        }
+        (Method::Post, "/api/capture") => match shared.capture_blocking(Duration::from_secs(60)) {
+            Ok(c) => {
+                if get("format") == "json" {
+                    json_resp(
+                        200,
+                        &json!({"ok": true, "file": c.file_name, "path": c.path, "width": c.width, "height": c.height,
+                        "bytes": c.bytes.len(), "took_ms": c.took_ms, "url": format!("/image/{}", c.file_name)}),
+                    )
+                } else {
+                    let r = Response::new(
+                        StatusCode(200),
+                        vec![],
+                        Cursor::new(c.bytes.to_vec()),
+                        Some(c.bytes.len()),
+                        None,
+                    )
+                    .boxed();
+                    with_cors(r)
+                        .with_header(hdr("Content-Type", "image/jpeg"))
+                        .with_header(hdr("X-Photo-Name", &c.file_name))
+                        .with_header(hdr("X-Photo-Width", &c.width.to_string()))
+                        .with_header(hdr("X-Photo-Height", &c.height.to_string()))
+                        .with_header(hdr(
+                            "Access-Control-Expose-Headers",
+                            "X-Photo-Name, X-Photo-Width, X-Photo-Height",
+                        ))
+                }
+            }
+            Err(e) => err(503, &e),
+        },
+        (Method::Get, "/api/last") => match shared.last_photo.lock().unwrap().clone() {
+            Some(c) => jpeg(c.bytes.to_vec()),
+            None => err(404, "no photo yet"),
+        },
+        (Method::Post, "/api/autofocus") => {
+            let (tx, rx) = std::sync::mpsc::channel();
+            shared.send(crate::service::Cmd::Autofocus(tx));
+            match rx.recv_timeout(Duration::from_secs(15)) {
+                Ok(Ok(())) => json_resp(200, &json!({"ok": true})),
+                Ok(Err(e)) => err(503, &e),
+                Err(_) => err(504, "camera did not answer"),
+            }
+        }
+        (Method::Post, "/api/reconnect") => {
+            shared.send(crate::service::Cmd::Reconnect);
+            json_resp(200, &json!({"ok": true}))
+        }
+        _ => err(404, "not found"),
+    };
+    let _ = req.respond(resp);
+}
+
+// ---------- digiCamControl dialect ----------
+
+fn dcc_cmd(shared: &Shared, cmd: &str) -> Resp {
+    match cmd.to_ascii_lowercase().as_str() {
+        "capture" | "capturenoaf" | "captureall" => {
+            // digiCamControl returns at once; clients poll "lastcaptured".
+            let (tx, rx) = std::sync::mpsc::channel();
+            shared.send(crate::service::Cmd::Capture(tx));
+            std::thread::spawn(move || {
+                if let Ok(Err(e)) = rx.recv_timeout(Duration::from_secs(60)) {
+                    log::warn!("capture (digiCamControl API): {e}");
+                }
+            });
+            text("OK")
+        }
+        "liveviewwnd_show" | "liveview_show" | "startliveview" => {
+            shared.want_live_view();
+            text("OK")
+        }
+        "liveviewwnd_hide" | "liveview_hide" | "stopliveview" => text("OK"),
+        "autofocus" | "liveview_focus" => {
+            let (tx, _rx) = std::sync::mpsc::channel();
+            shared.send(crate::service::Cmd::Autofocus(tx));
+            text("OK")
+        }
+        _ => text("OK"),
+    }
+}
+
+fn dcc_slc(shared: &Shared, slc: &str, p1: &str, p2: &str) -> Resp {
+    let name = p1.trim();
+    match slc.to_ascii_lowercase().as_str() {
+        "get" => {
+            if name.eq_ignore_ascii_case("lastcaptured") {
+                return text(
+                    &shared
+                        .last_photo
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .map(|c| c.file_name.clone())
+                        .unwrap_or_else(|| "-".into()),
+                );
+            }
+            if name.eq_ignore_ascii_case("session.folder") {
+                return text(&shared.status().photos_dir);
+            }
+            if name.eq_ignore_ascii_case("camera.devicename") || name.eq_ignore_ascii_case("camera")
+            {
+                return text(&shared.status().model);
+            }
+            match find_setting(shared, name) {
+                Some(s) => text(&s.value),
+                None => text("Unknown parameter"),
+            }
+        }
+        "list" => {
+            if name.eq_ignore_ascii_case("cameras") {
+                return json_resp(200, &vec![shared.status().model]);
+            }
+            match find_setting(shared, name) {
+                Some(s) => json_resp(200, &s.options),
+                None => text("Unknown parameter"),
+            }
+        }
+        "set" => match shared.set_blocking(name, p2) {
+            Ok(_) => text("OK"),
+            Err(e) => text(&format!("error: {e}")),
+        },
+        "capture" => dcc_cmd(shared, "capture"),
+        _ => text("Unknown parameter"),
+    }
+}
+
+fn find_setting(shared: &Shared, name: &str) -> Option<obscura::Setting> {
+    let key = obscura::canon::props::by_key(name)
+        .map(|d| d.key.to_owned())
+        .unwrap_or_else(|| name.to_lowercase());
+    shared.status().settings.into_iter().find(|s| s.key == key)
+}
+
+// ---------- live view ----------
+
+fn liveview_jpg(shared: &Shared) -> Resp {
+    shared.want_live_view();
+    // freshest frame if recent; otherwise wait for one
+    let f = shared.next_frame(None, Duration::from_millis(1500));
+    match f {
+        Some((_, data)) => jpeg(data.to_vec()).with_header(hdr("Cache-Control", "no-store")),
+        None => err(503, "no live view yet"),
+    }
+}
+
+struct Mjpeg {
+    shared: Arc<Shared>,
+    last: Option<u64>,
+    buf: Vec<u8>,
+    pos: usize,
+}
+
+impl Read for Mjpeg {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        while self.pos >= self.buf.len() {
+            match self.shared.next_frame(self.last, Duration::from_secs(5)) {
+                Some((n, f)) => {
+                    self.last = Some(n);
+                    self.buf.clear();
+                    self.buf.extend_from_slice(
+                        format!("--obscuraframe\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n", f.len()).as_bytes(),
+                    );
+                    self.buf.extend_from_slice(&f);
+                    self.buf.extend_from_slice(b"\r\n");
+                    self.pos = 0;
+                }
+                None => {
+                    // keep the connection alive while the camera is away
+                    self.shared.want_live_view();
+                    continue;
+                }
+            }
+        }
+        let n = out.len().min(self.buf.len() - self.pos);
+        out[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
+        self.pos += n;
+        Ok(n)
+    }
+}
+
+fn stream_mjpeg(req: Request, shared: Arc<Shared>) {
+    shared.want_live_view();
+    let body = Mjpeg {
+        shared,
+        last: None,
+        buf: Vec::new(),
+        pos: 0,
+    };
+    let r = Response::new(
+        StatusCode(200),
+        vec![],
+        Box::new(body) as Box<dyn Read + Send>,
+        None,
+        None,
+    );
+    let r = with_cors(r)
+        .with_header(hdr(
+            "Content-Type",
+            "multipart/x-mixed-replace; boundary=obscuraframe",
+        ))
+        .with_header(hdr("Cache-Control", "no-store"));
+    let _ = req.respond(r);
+}
+
+// ---------- helpers ----------
+
+fn image(shared: &Shared, name: &str) -> Resp {
+    let name = decode(name);
+    if name.contains('/') || name.contains('\\') || name.contains("..") {
+        return err(400, "bad name");
+    }
+    if let Some(c) = shared.last_photo.lock().unwrap().as_ref() {
+        if c.file_name == name {
+            return jpeg(c.bytes.to_vec());
+        }
+    }
+    let dir = shared.status().photos_dir;
+    match std::fs::read(std::path::Path::new(&dir).join(&name)) {
+        Ok(b) => jpeg(b),
+        Err(_) => err(404, "no such photo"),
+    }
+}
+
+fn parse_query(q: &str) -> Vec<(String, String)> {
+    q.split('&')
+        .filter(|s| !s.is_empty())
+        .map(|kv| {
+            let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
+            (decode(k), decode(v))
+        })
+        .collect()
+}
+
+fn decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'+' => out.push(b' '),
+            b'%' if i + 2 < b.len() => {
+                match u8::from_str_radix(std::str::from_utf8(&b[i + 1..i + 3]).unwrap_or("zz"), 16)
+                {
+                    Ok(v) => {
+                        out.push(v);
+                        i += 2;
+                    }
+                    Err(_) => out.push(b'%'),
+                }
+            }
+            c => out.push(c),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn value_from(body: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(body).ok()?;
+    match v.get("value")? {
+        serde_json::Value::String(s) => Some(s.clone()),
+        other => Some(other.to_string()),
+    }
+}
+
+fn hdr(k: &str, v: &str) -> Header {
+    Header::from_bytes(k.as_bytes(), v.as_bytes()).unwrap()
+}
+
+fn with_cors(r: Resp) -> Resp {
+    r.with_header(hdr("Access-Control-Allow-Origin", "*"))
+        .with_header(hdr(
+            "Access-Control-Allow-Methods",
+            "GET, POST, PUT, OPTIONS",
+        ))
+        .with_header(hdr("Access-Control-Allow-Headers", "Content-Type"))
+}
+
+fn text(s: &str) -> Resp {
+    with_cors(Response::from_string(s).boxed())
+        .with_header(hdr("Content-Type", "text/plain; charset=utf-8"))
+}
+
+fn html(s: &str) -> Resp {
+    with_cors(Response::from_string(s).boxed())
+        .with_header(hdr("Content-Type", "text/html; charset=utf-8"))
+}
+
+fn jpeg(b: Vec<u8>) -> Resp {
+    let n = b.len();
+    with_cors(Response::new(
+        StatusCode(200),
+        vec![],
+        Box::new(Cursor::new(b)) as Box<dyn Read + Send>,
+        Some(n),
+        None,
+    ))
+    .with_header(hdr("Content-Type", "image/jpeg"))
+}
+
+fn json_resp<T: serde::Serialize>(code: u16, v: &T) -> Resp {
+    with_cors(
+        Response::from_string(serde_json::to_string(v).unwrap_or_default())
+            .with_status_code(code)
+            .boxed(),
+    )
+    .with_header(hdr("Content-Type", "application/json"))
+}
+
+fn err(code: u16, msg: &str) -> Resp {
+    json_resp(code, &json!({"ok": false, "error": msg}))
+}
+
+const STATUS_PAGE: &str = include_str!("status.html");

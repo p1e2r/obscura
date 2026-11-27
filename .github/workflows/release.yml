@@ -1,0 +1,55 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            exe: obscurad.exe
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            exe: obscurad
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            exe: obscurad
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            exe: obscurad
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Test
+        if: matrix.target != 'x86_64-apple-darwin'
+        run: cargo test --release -p obscura
+      - name: Build
+        run: cargo build --release --target ${{ matrix.target }} -p obscurad
+      - name: Package
+        shell: bash
+        run: |
+          mkdir -p dist/obscura
+          cp target/${{ matrix.target }}/release/${{ matrix.exe }} dist/obscura/
+          cp README.md LICENSE dist/obscura/
+          cp packaging/60-obscura-canon.rules dist/obscura/ || true
+          cd dist && 7z a ../obscura-${{ matrix.target }}.zip obscura >/dev/null || zip -r ../obscura-${{ matrix.target }}.zip obscura
+      - uses: actions/upload-artifact@v4
+        with:
+          name: obscura-${{ matrix.target }}
+          path: obscura-${{ matrix.target }}.zip
+      - name: Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: obscura-${{ matrix.target }}.zip

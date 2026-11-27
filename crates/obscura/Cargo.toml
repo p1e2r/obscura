@@ -1,0 +1,36 @@
+[package]
+name = "obscura"
+description = "Open-source camera control for Canon EOS cameras (EOS R100 first) over USB and Wi-Fi - a free alternative to the vendor SDK"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = ["usb", "sim"]
+# USB transport through nusb (Linux, macOS, and Windows with the WinUSB driver)
+usb = ["dep:nusb"]
+# Built-in simulated camera, for development without hardware
+sim = ["dep:jpeg-encoder"]
+
+[dependencies]
+log = "0.4"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+nusb = { version = "0.2", optional = true }
+jpeg-encoder = { version = "0.7", optional = true }
+
+[dev-dependencies]
+env_logger = "0.11"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Devices_PortableDevices",
+    "Win32_Devices_Properties",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
+    "Win32_UI_Shell_PropertiesSystem",
+    "Win32_Foundation",
+] }
+windows-core = "0.62"

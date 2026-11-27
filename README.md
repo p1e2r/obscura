@@ -1,0 +1,114 @@
+# Obscura
+
+Open-source camera control for Canon EOS cameras — built for the **EOS R100** — over **USB or Wi-Fi**, without Canon's EDSDK.
+
+- **Real shutter**: presses the camera's shutter button (half-press autofocus, then full press), not a live-view grab.
+- **Full resolution**: photos go straight from the camera's memory to the computer as full-size JPEGs (6000×4000 on the R100). On connect it switches to the largest Fine JPEG automatically.
+- **Every setting**: ISO, shutter, aperture, exposure compensation, white balance, color temperature, picture style, image quality, focus mode, AF method, drive, metering, Auto Lighting Optimizer, color space, aspect ratio and more — plus any other property the camera reports, by number.
+- **Live view**: ~30 fps MJPEG stream or single JPEGs.
+- **digiCamControl-compatible API** on port 5513, so apps written for digiCamControl (like the photobooth) work without changes.
+- **Status window** showing whether the service and camera are working, with live view, a test-shot button, all settings and a log.
+- No drivers to install on Windows: it talks through the camera driver Windows already uses.
+
+MIT licensed.
+
+## Pieces
+
+| | |
+|---|---|
+| `crates/obscura` | The library (Rust). PTP over USB, PTP/IP over Wi-Fi, Windows camera driver transport, Canon EOS protocol, simulated R100. |
+| `crates/obscurad` | The service app: HTTP API + status window. |
+
+## Running it
+
+Download `obscurad` for your system from Releases (or `cargo build --release -p obscurad`), plug the camera in by USB, switch it on, and run it. The window shows a green **READY** light when the camera is connected and the HTTP API is up.
+
+```
+obscurad                 window + API
+obscurad --headless      API only, no window (background service)
+obscurad --sim           simulated camera, for testing without hardware
+obscurad --wifi 192.168.1.50
+obscurad --list          list cameras
+obscurad --shoot a.jpg   take one photo and exit
+```
+
+Settings live in `config.json` (Windows `%APPDATA%\obscura`, macOS `~/Library/Application Support/obscura`, Linux `~/.config/obscura`) and can be changed in the window.
+
+### Windows
+Nothing to install. Close EOS Utility, digiCamControl and the Photos import dialog first; only one program can control the camera. If you previously switched the camera to WinUSB with Zadig, that works too.
+
+### macOS
+macOS starts its own camera daemon when a camera is plugged in; Obscura stops it automatically. Quit Image Capture, Photos and EOS Utility.
+
+### Linux
+Install `packaging/60-obscura-canon.rules` to `/etc/udev/rules.d/` so you don't need root. Obscura takes the camera over from gvfs/gphoto automatically.
+
+### Wi-Fi (experimental)
+On the R100: **Wireless features → Wi-Fi/Bluetooth connection → Remote control (EOS Utility)**, join the same network as the computer, and note the camera's IP address. Put the IP in the window (Connection → Wi-Fi) or run `obscurad --wifi <ip>`. The first time, confirm the pairing on the camera. USB is faster and more reliable for a booth.
+
+## Photobooth
+
+The photobooth's "Canon via digiCamControl" mode works as-is:
+
+1. Quit digiCamControl (both use port 5513).
+2. Start `obscurad` (add it to startup on the booth PC).
+3. In the booth/staff panel keep camera type **Canon via digiCamControl** and live view **digiCamControl (USB)**; `digiCamControlUrl` stays `http://localhost:5513`.
+
+Captures, the live view, the panel's ISO / shutter / aperture / white balance / EV controls and the camera report all go through Obscura. Photos are also saved in the photos folder (kept 14 days by default).
+
+## HTTP API
+
+Default address `http://127.0.0.1:5513` (set `bind` to `0.0.0.0` to allow other machines). CORS is open.
+
+### Native
+
+| Method | Path | |
+|---|---|---|
+| GET | `/` | Status page (live view, test shot, settings) |
+| GET | `/api/status` | Service and camera state, battery, shots left, all settings |
+| POST | `/api/capture` | Press the shutter; returns the full-size JPEG (`X-Photo-Name/Width/Height` headers). `?format=json` returns info + `/image/<name>` URL instead |
+| GET | `/api/last` | Last photo |
+| GET | `/api/liveview.mjpg` | MJPEG live view stream (use as an `<img src>`) |
+| GET | `/api/liveview.jpg` | One live view frame |
+| GET | `/api/settings` | All settings: `key`, `name`, `value`, `options`, `writable` |
+| PUT | `/api/settings/{key}` | `{"value":"1/125"}` |
+| PUT | `/api/settings` | Several at once: `{"iso":"400","aperture":"5.6"}` |
+| POST | `/api/autofocus` | Half-press autofocus |
+| POST | `/api/reconnect` | Drop and reconnect the camera |
+
+Values are written the way the camera shows them (`"400"`, `"1/125"`, `"5.6"`, `"+1/3"`, `"Daylight"`, `"L Fine JPEG"`). Close enough also works: `"f/5.6"`, `"ISO 400"`, `"1/125s"`, `"-0.7"`, or a raw value like `"0x58"`.
+
+Setting keys: `mode` (read-only, follows the mode dial), `iso`, `shutter`, `aperture`, `ev`, `metering`, `aeb`, `alo`, `quality`, `whitebalance`, `colortemp`, `wbshift_ab`, `wbshift_gm`, `picturestyle`, `colorspace`, `aspect`, `highisonr`, `focusmode`, `afmethod`, `drive`, `capturetarget`, `autopoweroff`, `review`, `owner`, `artist`, `copyright`, `evfoutput`, `evfmode`, plus read-only `battery`, `shotsleft`, `lens`, `serial`, `shuttercount`. Unknown properties appear as `0xd1xx`.
+
+Shutter, aperture and ISO can only be changed in modes that allow it — put the mode dial on **M** for a booth.
+
+### digiCamControl compatible
+
+`/?CMD=Capture`, `/?slc=get&param1=lastcaptured`, `/?slc=get|list|set&param1=camera.isonumber|camera.shutterspeed|camera.fnumber|camera.whitebalance|camera.exposurecompensation&param2=…`, `/image/<name>`, `/liveview.jpg`.
+
+## Library
+
+```rust
+use obscura::{Camera, Options};
+
+let mut cam = Camera::open_usb(None, Options::default())?;   // or open_wifi("192.168.1.50", …), open_sim(…)
+cam.set("iso", "400")?;
+cam.set("shutter", "1/125")?;
+for s in cam.settings() {
+    println!("{} = {} {:?}", s.name, s.value, s.options);
+}
+if let Some(jpeg) = cam.live_view_frame()? { /* ~960x640 JPEG */ }
+let photo = cam.capture()?;                                   // real shutter
+std::fs::write(&photo.name, &photo.data)?;
+cam.close()?;
+```
+
+`Options`: `save_to` (`Computer` — fastest, nothing written to the card — or `Card`), `shoot_on_af_fail` (take the picture even if autofocus can't lock; default on), `best_quality` (largest Fine JPEG on connect; default on), `keep_camera_screen`.
+
+## Status
+
+The protocol code is tested end-to-end against the built-in simulated R100 over every transport path (USB framing is shared with PTP, Wi-Fi framing has its own test with a fake camera). It has not yet been run against every R100 firmware; if something misbehaves, run with `-v` and open an issue with the log.
+
+## Credits
+
+Canon's PTP extensions are undocumented. The opcode, event and property knowledge here comes from years of public reverse engineering by the [libgphoto2](https://github.com/gphoto/libgphoto2) project; Obscura is a separate implementation.

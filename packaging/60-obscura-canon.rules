@@ -1,0 +1,2 @@
+# Let normal users talk to Canon cameras over USB (copy to /etc/udev/rules.d/)
+SUBSYSTEM=="usb", ATTR{idVendor}=="04a9", MODE="0666", ENV{ID_GPHOTO2}="", ENV{GPHOTO2_DRIVER}=""

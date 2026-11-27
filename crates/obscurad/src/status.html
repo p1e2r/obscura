@@ -1,0 +1,120 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Obscura</title>
+<style>
+  :root { color-scheme: dark; --bg:#0f1115; --card:#181b22; --line:#262a33; --text:#e7e9ee; --dim:#8b92a1; --ok:#35c46b; --warn:#f1b434; --bad:#ef5350; --accent:#ff7a3d; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; background:var(--bg); color:var(--text); }
+  header { display:flex; align-items:center; gap:12px; padding:14px 20px; border-bottom:1px solid var(--line); }
+  header h1 { font-size:16px; margin:0; font-weight:650; letter-spacing:.2px; }
+  .dot { width:11px; height:11px; border-radius:50%; background:var(--bad); box-shadow:0 0 0 4px #ef535022; }
+  .dot.ready { background:var(--ok); box-shadow:0 0 0 4px #35c46b22; }
+  .dot.busy { background:var(--warn); box-shadow:0 0 0 4px #f1b43422; }
+  #msg { color:var(--dim); }
+  main { display:grid; grid-template-columns:minmax(0,1fr) 340px; gap:16px; padding:16px 20px; }
+  @media (max-width: 900px) { main { grid-template-columns:1fr; } }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:14px; }
+  .lv { position:relative; aspect-ratio:3/2; background:#000; border-radius:8px; overflow:hidden; display:grid; place-items:center; color:var(--dim); }
+  .lv img { width:100%; height:100%; object-fit:contain; display:block; }
+  .row { display:flex; gap:8px; margin-top:12px; flex-wrap:wrap; }
+  button { background:#232833; color:var(--text); border:1px solid var(--line); border-radius:7px; padding:8px 14px; font:inherit; cursor:pointer; }
+  button.primary { background:var(--accent); border-color:var(--accent); color:#160800; font-weight:600; }
+  button:disabled { opacity:.5; cursor:default; }
+  dl { display:grid; grid-template-columns:auto 1fr; gap:6px 12px; margin:0; }
+  dt { color:var(--dim); } dd { margin:0; text-align:right; font-variant-numeric:tabular-nums; }
+  h2 { font-size:12px; text-transform:uppercase; letter-spacing:.8px; color:var(--dim); margin:0 0 10px; font-weight:600; }
+  .settings { display:grid; grid-template-columns:auto 1fr; gap:6px 10px; align-items:center; }
+  select, input { width:100%; background:#11141a; color:var(--text); border:1px solid var(--line); border-radius:6px; padding:5px 7px; font:inherit; }
+  .stack > * + * { margin-top:16px; }
+  #last img { width:100%; border-radius:6px; margin-top:8px; }
+  .err { color:var(--bad); margin-top:8px; min-height:1em; }
+  code { background:#11141a; padding:1px 5px; border-radius:4px; }
+</style>
+</head>
+<body>
+<header><div class="dot" id="dot"></div><h1>Obscura</h1><span id="msg">Connecting to the service…</span></header>
+<main>
+  <section class="stack">
+    <div class="card">
+      <div class="lv" id="lvbox"><span id="lvhint">Live view is off</span></div>
+      <div class="row">
+        <button id="lvbtn">Start live view</button>
+        <button id="af">Autofocus</button>
+        <button class="primary" id="shoot">Take photo</button>
+        <button id="reconnect">Reconnect</button>
+      </div>
+      <div class="err" id="err"></div>
+    </div>
+    <div class="card" id="last"><h2>Last photo</h2><div id="lastinfo" style="color:var(--dim)">None yet</div></div>
+  </section>
+  <section class="stack">
+    <div class="card"><h2>Camera</h2><dl id="info"></dl></div>
+    <div class="card"><h2>Settings</h2><div class="settings" id="settings"></div></div>
+    <div class="card"><h2>API</h2><div style="color:var(--dim)">Photobooth / digiCamControl clients: <code id="api"></code>. JSON: <code>/api/status</code>, <code>/api/capture</code>, <code>/api/settings</code>, <code>/api/liveview.mjpg</code>.</div></div>
+  </section>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+let lvOn = false, editing = false;
+const shown = ['mode','iso','shutter','aperture','ev','whitebalance','colortemp','picturestyle','quality','focusmode','afmethod','drive','metering','alo','capturetarget'];
+
+$('lvbtn').onclick = () => {
+  lvOn = !lvOn;
+  $('lvbtn').textContent = lvOn ? 'Stop live view' : 'Start live view';
+  const box = $('lvbox');
+  box.innerHTML = lvOn ? '<img src="/api/liveview.mjpg?t=' + Date.now() + '">' : '<span>Live view is off</span>';
+};
+$('shoot').onclick = async () => {
+  $('shoot').disabled = true; $('err').textContent = '';
+  try {
+    const r = await fetch('/api/capture?format=json', { method: 'POST' });
+    const j = await r.json();
+    if (!j.ok) throw new Error(j.error);
+    $('lastinfo').innerHTML = `${j.file} — ${j.width}×${j.height}, ${(j.bytes/1048576).toFixed(1)} MB in ${j.took_ms} ms<img src="${j.url}">`;
+  } catch (e) { $('err').textContent = e.message; }
+  $('shoot').disabled = false;
+};
+$('af').onclick = async () => { const r = await fetch('/api/autofocus', { method: 'POST' }); if (!r.ok) $('err').textContent = (await r.json()).error; };
+$('reconnect').onclick = () => fetch('/api/reconnect', { method: 'POST' });
+
+function row(k, v) { return v === undefined || v === null || v === '' ? '' : `<dt>${k}</dt><dd>${v}</dd>`; }
+async function poll() {
+  try {
+    const s = await (await fetch('/api/status')).json();
+    $('dot').className = 'dot ' + (s.state === 'ready' ? 'ready' : s.state === 'capturing' || s.state === 'connecting' ? 'busy' : '');
+    $('msg').textContent = s.state === 'ready' ? `${s.model} ready` : s.message;
+    $('api').textContent = s.api;
+    $('info').innerHTML = row('Model', s.model) + row('Link', s.link) + row('Battery', s.battery) + row('Shots left', s.shots_left)
+      + row('Quality', s.quality) + row('Live view', s.live_view ? s.live_view_fps.toFixed(1) + ' fps' : 'off')
+      + row('Photos taken', s.captures + (s.failed_captures ? ` (${s.failed_captures} failed)` : '')) + row('Serial', s.serial)
+      + row('Firmware', s.firmware) + row('Version', s.version) + row('Last error', s.last_error);
+    if (!editing) {
+      const byKey = Object.fromEntries(s.settings.map((x) => [x.key, x]));
+      $('settings').innerHTML = shown.filter((k) => byKey[k]).map((k) => {
+        const x = byKey[k];
+        const ctl = x.writable && x.options.length
+          ? `<select data-k="${k}">${x.options.map((o) => `<option${o === x.value ? ' selected' : ''}>${o}</option>`).join('')}${x.options.includes(x.value) ? '' : `<option selected>${x.value}</option>`}</select>`
+          : x.writable ? `<input data-k="${k}" value="${x.value}">` : `<span>${x.value}</span>`;
+        return `<label>${x.name}</label>${ctl}`;
+      }).join('');
+      document.querySelectorAll('#settings [data-k]').forEach((el) => {
+        el.onfocus = () => { editing = true; };
+        el.onblur = () => { editing = false; };
+        el.onchange = async () => {
+          const r = await fetch('/api/settings/' + el.dataset.k, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ value: el.value }) });
+          const j = await r.json();
+          $('err').textContent = r.ok ? '' : j.error;
+          editing = false;
+        };
+      });
+    }
+  } catch { $('dot').className = 'dot'; $('msg').textContent = 'Service not running'; }
+  setTimeout(poll, 1000);
+}
+poll();
+</script>
+</body>
+</html>

@@ -1,0 +1,22 @@
+[package]
+name = "obscurad"
+description = "Obscura camera service: HTTP API (digiCamControl-compatible) and status window for Canon EOS cameras"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "obscurad"
+path = "src/main.rs"
+
+[dependencies]
+obscura = { path = "../obscura" }
+log = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tiny_http = "0.12"
+dirs = "6"
+eframe = { version = "0.37", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
+
