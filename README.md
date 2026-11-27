@@ -1,6 +1,10 @@
 # Obscura
 
+![digiCamControl compatible](https://img.shields.io/badge/digiCamControl-compatible-ff7a3d) ![Canon EOS R100](https://img.shields.io/badge/Canon-EOS%20R100-cc0000) ![License: MIT](https://img.shields.io/badge/license-MIT-blue)
+
 Open-source camera control for Canon EOS cameras — built for the **EOS R100** — over **USB or Wi-Fi**, without Canon's EDSDK.
+
+**digiCamControl compatible:** Obscura serves digiCamControl's web server API on the same port (5513), so photobooths and other apps built for digiCamControl work with it unchanged — just quit digiCamControl and start Obscura. Unlike digiCamControl, it runs on Windows, macOS and Linux.
 
 - **Real shutter**: presses the camera's shutter button (half-press autofocus, then full press), not a live-view grab.
 - **Full resolution**: photos go straight from the camera's memory to the computer as full-size JPEGs (6000×4000 on the R100). On connect it switches to the largest Fine JPEG automatically.
@@ -84,7 +88,21 @@ Shutter, aperture and ISO can only be changed in modes that allow it — put the
 
 ### digiCamControl compatible
 
-`/?CMD=Capture`, `/?slc=get&param1=lastcaptured`, `/?slc=get|list|set&param1=camera.isonumber|camera.shutterspeed|camera.fnumber|camera.whitebalance|camera.exposurecompensation&param2=…`, `/image/<name>`, `/liveview.jpg`.
+Point any digiCamControl client at `http://localhost:5513` (the same address digiCamControl's web server uses). Supported:
+
+| Request | Does |
+|---|---|
+| `/?CMD=Capture` | Press the shutter (returns at once, like digiCamControl) |
+| `/?slc=get&param1=lastcaptured` | File name of the newest photo (`-` if none) |
+| `/image/<name>` | Download that photo, full size |
+| `/liveview.jpg` | Current live view frame |
+| `/?slc=get&param1=<property>` | Current value of a setting |
+| `/?slc=list&param1=<property>` | Values the camera accepts (JSON array) |
+| `/?slc=set&param1=<property>&param2=<value>` | Change a setting (`OK` or `error: …`) |
+
+Property names: `camera.isonumber`, `camera.shutterspeed`, `camera.fnumber`, `camera.whitebalance`, `camera.exposurecompensation`, `camera.mode`, `camera.compressionsetting`, `camera.focusmode`, `camera.drivemode`, `camera.meteringmode` — or any Obscura setting key.
+
+Full list: `/?CMD=Capture`, `/?slc=get&param1=lastcaptured`, `/?slc=get|list|set&param1=camera.isonumber|camera.shutterspeed|camera.fnumber|camera.whitebalance|camera.exposurecompensation&param2=…`, `/image/<name>`, `/liveview.jpg`.
 
 ## Library
 
