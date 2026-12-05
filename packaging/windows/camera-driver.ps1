@@ -102,9 +102,11 @@ function Install-Task {
     }
     # SYSTEM and administrators own the folder; users may only read it, except the request folder
     # (Obscura writes what it wants there). Nobody but administrators can change what SYSTEM runs.
+    # administrators own it too: a folder a user made beforehand stays theirs otherwise, and they could
+    # swap in their own script for SYSTEM to run
+    icacls $Base /setowner '*S-1-5-32-544' /T /C /Q | Out-Null
     icacls $Base /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX' /T /C /Q | Out-Null
     icacls (Join-Path $Base 'request') /grant '*S-1-5-32-545:(OI)(CI)M' /T /C /Q | Out-Null
-    Set-Content -Path (Join-Path $Base 'version.txt') -Value $Version -Encoding ASCII
 
     $script = Join-Path $Base 'camera-driver.ps1'
     $xml = @"
@@ -136,8 +138,12 @@ function Install-Task {
   </Actions>
 </Task>
 "@
-    Register-ScheduledTask -TaskName $Task -Xml $xml -Force | Out-Null
-    if ($?) { Log "task '$Task' registered" } else { Log "could not register the task: $($Error[0])" }
+    Register-ScheduledTask -TaskName $Task -Xml $xml -Force -ErrorAction SilentlyContinue | Out-Null
+    if (Get-ScheduledTask -TaskName $Task -ErrorAction SilentlyContinue) {
+        Log "task '$Task' registered"
+        # only now: Booth Setup sets this up again until it worked
+        Set-Content -Path (Join-Path $Base 'version.txt') -Value $Version -Encoding ASCII
+    } else { Log "could not register the task: $($Error[0])" }
 }
 
 switch ($Mode) {

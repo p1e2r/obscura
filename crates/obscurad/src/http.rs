@@ -47,6 +47,29 @@ fn handle(req: Request, shared_arc: Arc<Shared>) {
     let path = path.trim_end_matches('/').to_owned();
     let method = req.method().clone();
 
+    // Only this PC's own pages may use the camera: a web page opened on the booth PC must not be able
+    // to take pictures or read photos. Browsers send Origin on cross-site requests; the booth app is
+    // app://booth (or a localhost page). A Host that is a name other than localhost is a DNS-rebinding
+    // trick (an IP address is fine, for Obscura on the LAN).
+    let header = |k: &'static str| -> Option<String> {
+        req.headers()
+            .iter()
+            .find(|h| h.field.equiv(k))
+            .map(|h| h.value.as_str().to_ascii_lowercase())
+    };
+    if let Some(origin) = header("Origin") {
+        if !origin_ok(&origin) {
+            let _ = req.respond(err(403, "not allowed from this page"));
+            return;
+        }
+    }
+    if let Some(host) = header("Host") {
+        if !host_ok(&host) {
+            let _ = req.respond(err(403, "not allowed"));
+            return;
+        }
+    }
+
     if method == Method::Options {
         let _ = req.respond(with_cors(Response::empty(204).boxed()));
         return;
@@ -331,9 +354,42 @@ fn stream_mjpeg(req: Request, shared: Arc<Shared>) {
 
 // ---------- helpers ----------
 
+fn origin_ok(origin: &str) -> bool {
+    if origin == "app://booth" {
+        return true;
+    }
+    let rest = origin
+        .strip_prefix("http://")
+        .or_else(|| origin.strip_prefix("https://"))
+        .unwrap_or("");
+    let host = rest.rsplit_once(':').map_or(rest, |(h, port)| {
+        if port.chars().all(|c| c.is_ascii_digit()) {
+            h
+        } else {
+            rest
+        }
+    });
+    matches!(host, "localhost" | "127.0.0.1" | "[::1]")
+}
+
+fn host_ok(host: &str) -> bool {
+    let h = if host.starts_with('[') {
+        host.split(']').next().unwrap_or("").trim_start_matches('[')
+    } else {
+        host.rsplit_once(':').map_or(host, |(h, _)| h)
+    };
+    h == "localhost" || h.parse::<std::net::IpAddr>().is_ok()
+}
+
 fn image(shared: &Shared, name: &str) -> Resp {
     let name = decode(name);
-    if name.contains('/') || name.contains('\\') || name.contains("..") {
+    // a plain file name only (no folders, drive letters or Windows stream names)
+    if name.is_empty()
+        || name.starts_with('.')
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ' '))
+    {
         return err(400, "bad name");
     }
     if let Some(c) = shared.last_photo.lock().unwrap().as_ref() {
