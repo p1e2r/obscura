@@ -63,6 +63,9 @@ pub struct Status {
     pub quality: String,
     pub live_view: bool,
     pub live_view_fps: f32,
+    /// How long the camera link takes to hand over one live view frame (ms, average of the last
+    /// frames): high on Windows' own driver, low on WinUSB.
+    pub live_view_read_ms: f32,
     pub frames: u64,
     pub captures: u64,
     pub failed_captures: u64,
@@ -148,6 +151,7 @@ pub fn start(cfg: Config) -> Arc<Shared> {
             quality: String::new(),
             live_view: false,
             live_view_fps: 0.0,
+            live_view_read_ms: 0.0,
             frames: 0,
             captures: 0,
             failed_captures: 0,
@@ -183,6 +187,8 @@ pub fn start(cfg: Config) -> Arc<Shared> {
                 cam: None,
                 frame_no: 0,
                 fps_window: VecDeque::new(),
+                driver: crate::driver::Driver::default(),
+                read_ms: 0.0,
             }
             .run(rx)
         })
@@ -196,6 +202,8 @@ struct Service {
     cam: Option<Camera>,
     frame_no: u64,
     fps_window: VecDeque<Instant>,
+    driver: crate::driver::Driver,
+    read_ms: f32,
 }
 
 impl Service {
@@ -254,13 +262,27 @@ impl Service {
                 Err(RecvTimeoutError::Timeout) => {
                     let cam = self.cam.as_mut().unwrap();
                     if lv_wanted {
-                        last_frame = Instant::now();
-                        match cam.live_view_frame() {
+                        let asked = Instant::now();
+                        last_frame = asked;
+                        let r = cam.live_view_frame();
+                        let took = asked.elapsed();
+                        match r {
                             Ok(Some(jpeg)) => {
+                                let ms = took.as_secs_f32() * 1000.0;
+                                self.read_ms = if self.read_ms == 0.0 {
+                                    ms
+                                } else {
+                                    self.read_ms * 0.9 + ms * 0.1
+                                };
                                 self.publish_frame(jpeg);
                                 Ok(())
                             }
-                            Ok(None) => Ok(()),
+                            // no new frame yet: ask again very soon (not a whole frame later), so
+                            // each frame is picked up as soon as the camera has it
+                            Ok(None) => {
+                                last_frame = Instant::now() - frame_gap + Duration::from_millis(4);
+                                Ok(())
+                            }
                             Err(e) => Err(e),
                         }
                     } else {
@@ -340,13 +362,21 @@ impl Service {
                     s.connected_since = Some(now_unix());
                     s.last_error.clear();
                 }
+                let link = cam.link_description();
                 self.cam = Some(cam);
                 self.refresh_status();
+                if self.cfg.connection != Connection::Simulator {
+                    self.driver
+                        .connected(&link, self.cfg.usb_driver != "windows");
+                }
             }
             Err(e) => {
                 let quiet = matches!(e, Error::NotFound(_));
                 if !quiet {
                     log::warn!("connect failed: {e}");
+                    if matches!(self.cfg.connection, Connection::Usb | Connection::Auto) {
+                        self.driver.open_failed(&e.to_string());
+                    }
                 }
                 self.set_state(State::Searching, &e.to_string());
             }
@@ -477,7 +507,11 @@ impl Service {
                 None => Ok(()),
             });
         if let Err(e) = write {
-            log::warn!("could not save {} in {}: {e} (the photo still went to the app)", file_name, self.cfg.photos_dir.display());
+            log::warn!(
+                "could not save {} in {}: {e} (the photo still went to the app)",
+                file_name,
+                self.cfg.photos_dir.display()
+            );
         }
         Ok(Captured {
             file_name,
@@ -505,6 +539,7 @@ impl Service {
         let mut s = self.shared.status.lock().unwrap();
         s.frames += 1;
         s.live_view_fps = self.fps_window.len() as f32 / 2.0;
+        s.live_view_read_ms = (self.read_ms * 10.0).round() / 10.0;
     }
 
     fn refresh_status(&mut self) {

@@ -50,6 +50,31 @@ Install `packaging/60-obscura-canon.rules` to `/etc/udev/rules.d/` so you don't 
 ### Wi-Fi (experimental)
 On the R100: **Wireless features → Wi-Fi/Bluetooth connection → Remote control (EOS Utility)**, join the same network as the computer, and note the camera's IP address. Put the IP in the window (Connection → Wi-Fi) or run `obscurad --wifi <ip>`. The first time, confirm the pairing on the camera. USB is faster and more reliable for a booth.
 
+## Faster live view on Windows (WinUSB)
+
+Out of the box Windows hands the camera to its own camera driver (WPD), and Obscura talks to it through
+that. It works, but every live view frame goes through several driver round trips, so live view lags.
+With the WinUSB driver Obscura talks to the camera directly.
+
+`packaging/windows/camera-driver.ps1` does the swap and sets it up to keep working:
+
+- `camera-driver.ps1 setup`, run once as administrator (the photobooth's Booth Setup does this on install
+  and update): copies itself and `wdi-simple.exe` to `%ProgramData%\ObscuraDriver`, registers the
+  **Obscura camera driver** scheduled task (runs as SYSTEM, any user may start it) and switches a
+  plugged-in camera.
+- Obscura starts that task by itself whenever it finds the camera on Windows' driver (plugged in later,
+  other USB port, after a Windows update).
+- If Obscura can't open the camera on WinUSB for a minute and a half, it asks the task to give the
+  camera back to Windows' driver and stops asking for WinUSB on that PC
+  (`%ProgramData%\ObscuraDriver\request\keep-windows-driver.txt`; delete it to try again).
+- `camera-driver.ps1 restore` (as administrator) gives the camera back to Windows' driver by hand.
+  Set `"usb_driver": "windows"` in Obscura's config to never swap.
+
+After the swap, Windows Photos, EOS Utility and EOS Webcam Utility no longer see the camera.
+`wdi-simple.exe` is libwdi's command line tool (LGPL-3.0, github.com/pbatard/libwdi), built with
+`build-wdi-simple.sh` and `libwdi-no-coinstallers.patch` (Windows' built-in WinUSB, no Windows 7 files).
+The status shows `live_view_read_ms`: how long one live view frame takes to come off the camera link.
+
 ## Photobooth
 
 The photobooth's "Canon via digiCamControl" mode works as-is:

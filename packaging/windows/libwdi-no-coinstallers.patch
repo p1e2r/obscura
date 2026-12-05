@@ -1,0 +1,60 @@
+diff --git a/libwdi/winusb.cat.in b/libwdi/winusb.cat.in
+index 9604596..a7e5a68 100644
+--- a/libwdi/winusb.cat.in
++++ b/libwdi/winusb.cat.in
+@@ -1,5 +1,2 @@
+-# List of the binaries referenced by the WinUSB inf
+-# These are used to generate and self-sign a .cat file
+-
+-WdfCoInstaller#WDF_VERSION#.dll
+-winusbcoinstaller2.dll
+\ No newline at end of file
++# List of the binaries referenced by the WinUSB inf
++# (none: Windows' built-in WinUSB, no co-installers)
+diff --git a/libwdi/winusb.inf.in b/libwdi/winusb.inf.in
+index 0c0774e..448585f 100644
+--- a/libwdi/winusb.inf.in
++++ b/libwdi/winusb.inf.in
+@@ -65,36 +65,24 @@ AddReg = #USE_DEVICE_INTERFACE_GUID#
+ HKR,,DeviceInterfaceGUIDs,0x10000,%DeviceGUID%
+ 
+ [USB_Install.NTx86.CoInstallers]
+-AddReg    = CoInstallers_AddReg
+-CopyFiles = CoInstallers_CopyFiles
++;
+ 
+ [USB_Install.NTamd64.CoInstallers]
+-AddReg    = CoInstallers_AddReg
+-CopyFiles = CoInstallers_CopyFiles
++;
+ 
+ [USB_Install.NTarm64.CoInstallers]
+ ;
+ 
+-[CoInstallers_AddReg]
+-HKR,,CoInstallers32,0x00010000,"WdfCoInstaller#WDF_VERSION#.dll,WdfCoInstaller","WinUSBCoInstaller2.dll"
+-
+-[CoInstallers_CopyFiles]
+-WinUSBCoInstaller2.dll
+-WdfCoInstaller#WDF_VERSION#.dll
+-
+-[DestinationDirs]
+-CoInstallers_CopyFiles = 11
++; Windows 8 and later have WinUSB built in: no co-installers (as on arm64)
+ 
+ [SourceDisksNames]
+ 1 = %SourceName%
+ 
+ [SourceDisksFiles.x86]
+-WinUSBCoInstaller2.dll = 1,x86
+-WdfCoInstaller#WDF_VERSION#.dll = 1,x86
++;
+ 
+ [SourceDisksFiles.amd64]
+-WinUSBCoInstaller2.dll = 1,amd64
+-WdfCoInstaller#WDF_VERSION#.dll = 1,amd64
++;
+ 
+ [SourceDisksFiles.arm64]
+ ;
+\ No newline at end of file

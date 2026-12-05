@@ -723,8 +723,13 @@ impl Camera {
         let (width, height) = jpeg_size(&data).unwrap_or((0, 0));
         // the camera's own file name (IMG_1234.JPG); some cameras/firmwares send junk here over the
         // Windows camera driver, so only a clean name is kept
-        let name = clean_file_name(&o.name)
-            .unwrap_or_else(|| format!("capture_{}.{}", unix_time(), if o.format == 0xB108 { "cr3" } else { "jpg" }));
+        let name = clean_file_name(&o.name).unwrap_or_else(|| {
+            format!(
+                "capture_{}.{}",
+                unix_time(),
+                if o.format == 0xB108 { "cr3" } else { "jpg" }
+            )
+        });
         log::info!(
             "captured {name}: {width}x{height}, {} KB in {:?}",
             data.len() / 1024,
@@ -912,7 +917,8 @@ impl Camera {
     /// One live view JPEG (about 960x640 on the R100), or None while the camera warms up.
     pub fn live_view_frame(&mut self) -> Result<Option<Vec<u8>>> {
         self.start_live_view()?;
-        if self.last_event_poll.elapsed() > Duration::from_millis(300) {
+        if self.last_event_poll.elapsed() > Duration::from_millis(1000) {
+            // fewer interruptions between live view frames
             self.poll_events()?;
         }
         let r = self.t.transaction(
@@ -1223,7 +1229,10 @@ pub fn clean_file_name(name: &str) -> Option<String> {
     if name.is_empty() || name.len() > 64 {
         return None;
     }
-    if !name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')) {
+    if !name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+    {
         return None;
     }
     let (stem, ext) = name.rsplit_once('.').unwrap_or((name, ""));
@@ -1238,15 +1247,34 @@ mod file_name_tests {
     use super::clean_file_name;
     #[test]
     fn keeps_normal_names() {
-        assert_eq!(clean_file_name("IMG_0001.JPG").as_deref(), Some("IMG_0001.JPG"));
-        assert_eq!(clean_file_name("IMG_0001.JPG\u{0}").as_deref(), Some("IMG_0001.JPG"));
-        assert_eq!(clean_file_name("capture_17.cr3").as_deref(), Some("capture_17.cr3"));
+        assert_eq!(
+            clean_file_name("IMG_0001.JPG").as_deref(),
+            Some("IMG_0001.JPG")
+        );
+        assert_eq!(
+            clean_file_name("IMG_0001.JPG\u{0}").as_deref(),
+            Some("IMG_0001.JPG")
+        );
+        assert_eq!(
+            clean_file_name("capture_17.cr3").as_deref(),
+            Some("capture_17.cr3")
+        );
     }
     #[test]
     fn drops_junk() {
-        for bad in ["", "\u{1}\u{2}", "\u{fffd}\u{fffd}", "a/b.jpg", "..\\x.jpg", "C:x.jpg", "IMG?.JPG", "a b.jpg", ".jpg", "x.toolongext"] {
+        for bad in [
+            "",
+            "\u{1}\u{2}",
+            "\u{fffd}\u{fffd}",
+            "a/b.jpg",
+            "..\\x.jpg",
+            "C:x.jpg",
+            "IMG?.JPG",
+            "a b.jpg",
+            ".jpg",
+            "x.toolongext",
+        ] {
             assert_eq!(clean_file_name(bad), None, "{bad:?}");
         }
     }
 }
-
