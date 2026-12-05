@@ -840,7 +840,7 @@ impl Camera {
             Some(opc) => loop {
                 let off = data.len() as u32;
                 let want = if size > 0 {
-                    (size as u32 - off).min(DOWNLOAD_CHUNK)
+                    (size as u32).saturating_sub(off).min(DOWNLOAD_CHUNK)
                 } else {
                     DOWNLOAD_CHUNK
                 };

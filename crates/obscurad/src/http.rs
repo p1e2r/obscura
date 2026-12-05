@@ -63,6 +63,36 @@ fn handle(req: Request, shared_arc: Arc<Shared>) {
             return;
         }
     }
+    // A web page can also reach the camera without fetch: an <img> or a link (no Origin header).
+    // Browsers mark those (Sec-Fetch-Mode no-cors / navigate, Sec-Fetch-Site cross-site): they may only
+    // see the live view and this status page, never take a photo, change a setting or read photos.
+    // The booth app uses fetch (cors, its own Origin above); programs (no Sec-Fetch headers) are fine.
+    let site = header("Sec-Fetch-Site").unwrap_or_default();
+    let mode = header("Sec-Fetch-Mode").unwrap_or_default();
+    if !site.is_empty() && site != "same-origin" && site != "none" && mode != "cors" {
+        let p = req
+            .url()
+            .split('?')
+            .next()
+            .unwrap_or("")
+            .trim_end_matches('/')
+            .to_ascii_lowercase();
+        let has_cmd = q
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("CMD") || k.eq_ignore_ascii_case("slc"));
+        let harmless = matches!(
+            p.as_str(),
+            "" | "/api/liveview.jpg"
+                | "/liveview.jpg"
+                | "/api/liveview.mjpg"
+                | "/liveview.mjpg"
+                | "/api/status"
+        ) && !has_cmd;
+        if !harmless {
+            let _ = req.respond(err(403, "not allowed from this page"));
+            return;
+        }
+    }
     if let Some(host) = header("Host") {
         if !host_ok(&host) {
             let _ = req.respond(err(403, "not allowed"));
@@ -142,7 +172,11 @@ fn handle(req: Request, shared_arc: Arc<Shared>) {
             }
             json_resp(200, &out)
         }
-        (Method::Post, "/api/capture") => match shared.capture_blocking(Duration::from_secs(60)) {
+        // ?timeout=<seconds>: how long the app waits (default 30 s, like the booth). A capture still
+        // waiting for the camera after that is dropped instead of shot later.
+        (Method::Post, "/api/capture") => match shared.capture_blocking(Duration::from_secs(
+            get("timeout").parse::<u64>().unwrap_or(30).clamp(5, 120),
+        )) {
             Ok(c) => {
                 if get("format") == "json" {
                     json_resp(
@@ -200,10 +234,15 @@ fn dcc_cmd(shared: &Shared, cmd: &str) -> Resp {
     match cmd.to_ascii_lowercase().as_str() {
         "capture" | "capturenoaf" | "captureall" => {
             // digiCamControl returns at once; clients poll "lastcaptured".
+            // digiCamControl clients poll "lastcaptured" for a few seconds; after 20 s nobody waits
+            let wait = Duration::from_secs(20);
             let (tx, rx) = std::sync::mpsc::channel();
-            shared.send(crate::service::Cmd::Capture(tx));
+            shared.send(crate::service::Cmd::Capture(
+                tx,
+                std::time::Instant::now() + wait,
+            ));
             std::thread::spawn(move || {
-                if let Ok(Err(e)) = rx.recv_timeout(Duration::from_secs(60)) {
+                if let Ok(Err(e)) = rx.recv_timeout(wait + Duration::from_secs(40)) {
                     log::warn!("capture (digiCamControl API): {e}");
                 }
             });
@@ -383,8 +422,14 @@ fn host_ok(host: &str) -> bool {
 
 fn image(shared: &Shared, name: &str) -> Resp {
     let name = decode(name);
-    // a plain file name only (no folders, drive letters or Windows stream names)
-    if name.is_empty()
+    // a plain file name only (no folders, drive letters, Windows stream or device names like CON.jpg)
+    let stem = name.split('.').next().unwrap_or("").to_ascii_uppercase();
+    let device = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || ((stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.len() == 4
+            && stem.as_bytes()[3].is_ascii_digit());
+    if device
+        || name.is_empty()
         || name.starts_with('.')
         || !name
             .chars()

@@ -13,7 +13,9 @@ use serde::Serialize;
 use crate::config::{Config, Connection};
 
 pub enum Cmd {
-    Capture(Sender<Result<Captured, String>>),
+    /// Take a photo. The Instant is when the asker stops waiting: a capture still in the queue by
+    /// then is dropped, not shot (no late surprise photo nobody gets).
+    Capture(Sender<Result<Captured, String>>, Instant),
     Set(String, String, Sender<Result<Setting, String>>),
     Autofocus(Sender<Result<(), String>>),
     Reconnect,
@@ -118,7 +120,7 @@ impl Shared {
 
     pub fn capture_blocking(&self, timeout: Duration) -> Result<Captured, String> {
         let (tx, rx) = channel();
-        self.send(Cmd::Capture(tx));
+        self.send(Cmd::Capture(tx, Instant::now() + timeout));
         rx.recv_timeout(timeout)
             .map_err(|_| "capture timed out".to_string())?
     }
@@ -227,7 +229,7 @@ impl Service {
                         self.cfg = *c;
                         last_attempt = None;
                     }
-                    Ok(Cmd::Capture(r)) => {
+                    Ok(Cmd::Capture(r, _)) => {
                         let _ = r.send(Err(self.not_connected()));
                     }
                     Ok(Cmd::Set(_, _, r)) => {
@@ -445,7 +447,12 @@ impl Service {
                     return Err(Error::Disconnected);
                 }
             }
-            Cmd::Capture(r) => {
+            Cmd::Capture(r, deadline) => {
+                if Instant::now() >= deadline {
+                    log::warn!("capture dropped: the app stopped waiting for it before the camera was free");
+                    let _ = r.send(Err("capture request expired".into()));
+                    return Ok(());
+                }
                 self.set_state(State::Capturing, "Taking a photo…");
                 let res = self.cam.as_mut().unwrap().capture();
                 let out = match res {

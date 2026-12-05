@@ -73,14 +73,16 @@ $('shoot').onclick = async () => {
     const r = await fetch('/api/capture?format=json', { method: 'POST' });
     const j = await r.json();
     if (!j.ok) throw new Error(j.error);
-    $('lastinfo').innerHTML = `${j.file} — ${j.width}×${j.height}, ${(j.bytes/1048576).toFixed(1)} MB in ${j.took_ms} ms<img src="${j.url}">`;
+    $('lastinfo').innerHTML = `${esc(j.file)} — ${j.width}×${j.height}, ${(j.bytes/1048576).toFixed(1)} MB in ${j.took_ms} ms<img src="${esc(j.url)}">`;
   } catch (e) { $('err').textContent = e.message; }
   $('shoot').disabled = false;
 };
 $('af').onclick = async () => { const r = await fetch('/api/autofocus', { method: 'POST' }); if (!r.ok) $('err').textContent = (await r.json()).error; };
 $('reconnect').onclick = () => fetch('/api/reconnect', { method: 'POST' });
 
-function row(k, v) { return v === undefined || v === null || v === '' ? '' : `<dt>${k}</dt><dd>${v}</dd>`; }
+// text from the camera (names, settings, errors) is shown as text, never as HTML
+const esc = (t) => String(t ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+function row(k, v) { return v === undefined || v === null || v === '' ? '' : `<dt>${k}</dt><dd>${esc(v)}</dd>`; }
 async function poll() {
   try {
     const s = await (await fetch('/api/status')).json();
@@ -96,9 +98,9 @@ async function poll() {
       $('settings').innerHTML = shown.filter((k) => byKey[k]).map((k) => {
         const x = byKey[k];
         const ctl = x.writable && x.options.length
-          ? `<select data-k="${k}">${x.options.map((o) => `<option${o === x.value ? ' selected' : ''}>${o}</option>`).join('')}${x.options.includes(x.value) ? '' : `<option selected>${x.value}</option>`}</select>`
-          : x.writable ? `<input data-k="${k}" value="${x.value}">` : `<span>${x.value}</span>`;
-        return `<label>${x.name}</label>${ctl}`;
+          ? `<select data-k="${k}">${x.options.map((o) => `<option${o === x.value ? ' selected' : ''}>${esc(o)}</option>`).join('')}${x.options.includes(x.value) ? '' : `<option selected>${esc(x.value)}</option>`}</select>`
+          : x.writable ? `<input data-k="${k}" value="${esc(x.value)}">` : `<span>${esc(x.value)}</span>`;
+        return `<label>${esc(x.name)}</label>${ctl}`;
       }).join('');
       document.querySelectorAll('#settings [data-k]').forEach((el) => {
         el.onfocus = () => { editing = true; };
