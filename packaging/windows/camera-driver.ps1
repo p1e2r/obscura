@@ -13,7 +13,7 @@
 
 param([string]$Mode = '')
 $ErrorActionPreference = 'Continue'
-$Version = '1'
+$Version = '2'
 $Base = Join-Path $env:ProgramData 'ObscuraDriver'
 $Task = 'Obscura camera driver'
 $Canon = '04A9'
