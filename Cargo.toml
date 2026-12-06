@@ -12,3 +12,7 @@ repository = "https://github.com/p1e2r/obscura"
 opt-level = 3
 lto = "thin"
 strip = true
+
+# the simulated camera encodes JPEGs: unoptimized that makes the tests slow
+[profile.dev.package.jpeg-encoder]
+opt-level = 3

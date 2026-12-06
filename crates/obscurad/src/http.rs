@@ -149,7 +149,7 @@ fn handle(req: Request, shared_arc: Arc<Shared>) {
             let value = value_from(&body).unwrap_or_else(|| get("value").to_owned());
             match shared.set_blocking(&key, &value) {
                 Ok(s) => json_resp(200, &s),
-                Err(e) => err(400, &e),
+                Err(e) => err(cam_status(&e, 400), &e),
             }
         }
         (Method::Put | Method::Post, "/api/settings") => {
@@ -204,7 +204,7 @@ fn handle(req: Request, shared_arc: Arc<Shared>) {
                         ))
                 }
             }
-            Err(e) => err(503, &e),
+            Err(e) => err(e.status, &e.message),
         },
         (Method::Get, "/api/last") => match shared.last_photo.lock().unwrap().clone() {
             Some(c) => jpeg(c.bytes.to_vec()),
@@ -215,7 +215,7 @@ fn handle(req: Request, shared_arc: Arc<Shared>) {
             shared.send(crate::service::Cmd::Autofocus(tx));
             match rx.recv_timeout(Duration::from_secs(15)) {
                 Ok(Ok(())) => json_resp(200, &json!({"ok": true})),
-                Ok(Err(e)) => err(503, &e),
+                Ok(Err(e)) => err(cam_status(&e, 502), &e),
                 Err(_) => err(504, "camera did not answer"),
             }
         }
@@ -236,11 +236,8 @@ fn dcc_cmd(shared: &Shared, cmd: &str) -> Resp {
             // digiCamControl returns at once; clients poll "lastcaptured".
             // digiCamControl clients poll "lastcaptured" for a few seconds; after 20 s nobody waits
             let wait = Duration::from_secs(20);
-            let (tx, rx) = std::sync::mpsc::channel();
-            shared.send(crate::service::Cmd::Capture(
-                tx,
-                std::time::Instant::now() + wait,
-            ));
+            let (req, rx) = crate::service::CaptureReq::new(std::time::Instant::now() + wait);
+            shared.send(crate::service::Cmd::Capture(req));
             std::thread::spawn(move || {
                 if let Ok(Err(e)) = rx.recv_timeout(wait + Duration::from_secs(40)) {
                     log::warn!("capture (digiCamControl API): {e}");
@@ -335,30 +332,49 @@ fn liveview_jpg(shared: &Shared, after: Option<u64>) -> Resp {
 struct Mjpeg {
     shared: Arc<Shared>,
     last: Option<u64>,
+    last_jpeg: Option<Arc<Vec<u8>>>,
+    /// 5 s waits in a row without a new frame
+    misses: u32,
     buf: Vec<u8>,
     pos: usize,
 }
 
+/// A stream that has never had a frame ends after this many 5 s waits.
+const MJPEG_MAX_MISSES: u32 = 12;
+
 impl Read for Mjpeg {
     fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
         while self.pos >= self.buf.len() {
-            match self.shared.next_frame(self.last, Duration::from_secs(5)) {
+            let f = match self.shared.next_frame(self.last, Duration::from_secs(5)) {
                 Some((n, f)) => {
                     self.last = Some(n);
-                    self.buf.clear();
-                    self.buf.extend_from_slice(
-                        format!("--obscuraframe\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n", f.len()).as_bytes(),
-                    );
-                    self.buf.extend_from_slice(&f);
-                    self.buf.extend_from_slice(b"\r\n");
-                    self.pos = 0;
+                    self.misses = 0;
+                    self.last_jpeg = Some(f.clone());
+                    f
                 }
                 None => {
-                    // keep the connection alive while the camera is away
-                    self.shared.want_live_view();
-                    continue;
+                    // camera away: send the last picture again now and then, so a viewer that
+                    // went away is noticed (the write fails) instead of this thread waiting for
+                    // it, and asking for live view, for good
+                    self.misses += 1;
+                    match &self.last_jpeg {
+                        Some(f) => f.clone(),
+                        None if self.misses >= MJPEG_MAX_MISSES => return Ok(0),
+                        None => continue,
+                    }
                 }
-            }
+            };
+            self.buf.clear();
+            self.buf.extend_from_slice(
+                format!(
+                    "--obscuraframe\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n",
+                    f.len()
+                )
+                .as_bytes(),
+            );
+            self.buf.extend_from_slice(&f);
+            self.buf.extend_from_slice(b"\r\n");
+            self.pos = 0;
         }
         let n = out.len().min(self.buf.len() - self.pos);
         out[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
@@ -372,6 +388,8 @@ fn stream_mjpeg(req: Request, shared: Arc<Shared>) {
     let body = Mjpeg {
         shared,
         last: None,
+        last_jpeg: None,
+        misses: 0,
         buf: Vec::new(),
         pos: 0,
     };
@@ -392,6 +410,21 @@ fn stream_mjpeg(req: Request, shared: Arc<Shared>) {
 }
 
 // ---------- helpers ----------
+
+/// HTTP status for a camera error text: 503 no camera, 504 no answer, otherwise `other` (400 a
+/// value the camera won't take, 502 the camera refused).
+fn cam_status(e: &str, other: u16) -> u16 {
+    if e.starts_with("camera not connected")
+        || e.contains("disconnected")
+        || e.starts_with("USB error")
+    {
+        503
+    } else if e.starts_with("camera did not answer") || e.contains("did not answer in time") {
+        504
+    } else {
+        other
+    }
+}
 
 fn origin_ok(origin: &str) -> bool {
     if origin == "app://booth" {
@@ -422,19 +455,7 @@ fn host_ok(host: &str) -> bool {
 
 fn image(shared: &Shared, name: &str) -> Resp {
     let name = decode(name);
-    // a plain file name only (no folders, drive letters, Windows stream or device names like CON.jpg)
-    let stem = name.split('.').next().unwrap_or("").to_ascii_uppercase();
-    let device = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || ((stem.starts_with("COM") || stem.starts_with("LPT"))
-            && stem.len() == 4
-            && stem.as_bytes()[3].is_ascii_digit());
-    if device
-        || name.is_empty()
-        || name.starts_with('.')
-        || !name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ' '))
-    {
+    if !plain_photo_name(&name) {
         return err(400, "bad name");
     }
     if let Some(c) = shared.last_photo.lock().unwrap().as_ref() {
@@ -447,6 +468,28 @@ fn image(shared: &Shared, name: &str) -> Resp {
         Ok(b) => jpeg(b),
         Err(_) => err(404, "no such photo"),
     }
+}
+
+fn plain_photo_name(name: &str) -> bool {
+    // a plain file name only (no folders, drive letters, Windows stream or device names like CON.jpg)
+    // (Windows ignores spaces at the end of a name part: "CON .jpg" is the console too)
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end()
+        .to_ascii_uppercase();
+    let device = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || ((stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.len() == 4
+            && stem.as_bytes()[3].is_ascii_digit());
+    !(device
+        || name.is_empty()
+        || name.len() > 200
+        || name.starts_with('.')
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ' ')))
 }
 
 fn parse_query(q: &str) -> Vec<(String, String)> {
@@ -540,3 +583,86 @@ fn err(code: u16, msg: &str) -> Resp {
 }
 
 const STATUS_PAGE: &str = include_str!("status.html");
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn origins() {
+        for ok in [
+            "app://booth",
+            "http://localhost:3000",
+            "http://127.0.0.1",
+            "https://[::1]:8443",
+        ] {
+            assert!(origin_ok(ok), "{ok}");
+        }
+        for bad in [
+            "null",
+            "http://evil.com",
+            "http://localhost.evil.com",
+            "http://127.0.0.1.nip.io",
+            "file://",
+            "app://boothx",
+        ] {
+            assert!(!origin_ok(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn hosts() {
+        for ok in [
+            "localhost:5513",
+            "127.0.0.1:5513",
+            "192.168.1.20:5513",
+            "[::1]:5513",
+            "localhost",
+        ] {
+            assert!(host_ok(ok), "{ok}");
+        }
+        for bad in [
+            "evil.com:5513",
+            "localhost.evil.com",
+            "127.0.0.1.nip.io:5513",
+        ] {
+            assert!(!host_ok(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn photo_names() {
+        for ok in ["20261206-101010123_IMG_0001.jpg", "a b.jpg", "x.cr3"] {
+            assert!(plain_photo_name(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "../x.jpg",
+            "..\\x.jpg",
+            "C:x.jpg",
+            "a/b.jpg",
+            ".hidden",
+            "CON.jpg",
+            "con .jpg",
+            "COM1.jpg",
+            "lpt9",
+            "x.jpg:stream",
+            "x%00.jpg",
+        ] {
+            assert!(!plain_photo_name(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn statuses() {
+        assert_eq!(
+            cam_status("camera not connected: Looking for the camera…", 400),
+            503
+        );
+        assert_eq!(cam_status("camera did not answer", 400), 504);
+        assert_eq!(
+            cam_status("'x' is not a valid value for iso; valid: 100", 400),
+            400
+        );
+    }
+}

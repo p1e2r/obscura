@@ -34,10 +34,13 @@ pub fn run(shared: Arc<Shared>, cfg: Config, cfg_path: PathBuf) -> eframe::Resul
     )
 }
 
+/// file name, width, height, KB, ms
+type ShotInfo = (String, u32, u32, usize, u64);
+
 #[derive(Default)]
 struct Shot {
     busy: bool,
-    result: Option<Result<(String, u32, u32, usize, u64), String>>,
+    result: Option<Result<ShotInfo, String>>,
     thumb: Option<egui::ColorImage>,
 }
 
@@ -182,7 +185,7 @@ impl App {
             let mut s = shot.lock().unwrap();
             s.busy = false;
             if let Err(e) = r {
-                s.result = Some(Err(e));
+                s.result = Some(Err(e.message));
             }
         });
     }
@@ -539,7 +542,7 @@ impl eframe::App for App {
                         }
                         Some(Ok((name, w, h, bytes, ms))) => {
                             ui.label(RichText::new("Shutter and download OK").color(GREEN));
-                            ui.label(format!("{name}"));
+                            ui.label(name.to_string());
                             ui.label(format!("{w} × {h} px, {:.1} MB, {ms} ms", *bytes as f32 / 1_048_576.0));
                         }
                         Some(Err(e)) => {

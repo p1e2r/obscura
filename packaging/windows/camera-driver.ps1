@@ -13,7 +13,7 @@
 
 param([string]$Mode = '')
 $ErrorActionPreference = 'Continue'
-$Version = '2'
+$Version = '3'
 $Base = Join-Path $env:ProgramData 'ObscuraDriver'
 $Task = 'Obscura camera driver'
 $Canon = '04A9'
@@ -151,6 +151,15 @@ switch ($Mode) {
     'winusb'  { Switch-ToWinUsb }
     'restore' { Restore-WindowsDriver }
     default   { Log "unknown mode '$Mode'" }
+}
+# Obscura may have asked to go back to Windows' driver while this run was switching (the task
+# ignores a start while it is still running, so that request would be lost, and the camera left
+# on a driver Obscura can't use)
+$f = Join-Path $Base 'request\mode.txt'
+if ($Mode -ne 'restore' -and (Test-Path $f) -and (((Get-Content $f -TotalCount 1) -as [string]).Trim().ToLower() -eq 'restore')) {
+    $Mode = 'restore'
+    Log 'asked to go back to Windows'' driver meanwhile'
+    Restore-WindowsDriver
 }
 # the next run (at logon, or started by Obscura) switches to WinUSB again unless asked otherwise
 if ($Mode -eq 'restore') { Set-Content -Path (Join-Path $Base 'request\mode.txt') -Value 'winusb' -Encoding ASCII }

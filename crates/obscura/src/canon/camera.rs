@@ -147,6 +147,9 @@ impl Camera {
     /// The built-in simulated R100, for developing without hardware.
     #[cfg(feature = "sim")]
     pub fn open_sim(opts: Options) -> Result<Camera> {
+        if crate::transport::sim::fault::get() == crate::transport::sim::fault::Fault::Unplugged {
+            return Err(Error::NotFound("simulated camera unplugged".into()));
+        }
         Camera::open(Box::new(crate::transport::sim::SimTransport::new()), opts)
     }
 
@@ -392,6 +395,11 @@ impl Camera {
         if self.last_event_poll.elapsed() > Duration::from_millis(500) {
             self.poll_events()?;
         }
+        self.discard_pending();
+        self.keep_awake()
+    }
+
+    fn keep_awake(&mut self) -> Result<()> {
         if self.last_keepalive.elapsed() > Duration::from_secs(20) {
             if self.info.supports(op::EOS_KEEP_DEVICE_ON) {
                 self.op(op::EOS_KEEP_DEVICE_ON, &[], "KeepDeviceOn")?;
@@ -399,6 +407,19 @@ impl Camera {
             self.last_keepalive = Instant::now();
         }
         Ok(())
+    }
+
+    /// Photos nobody asked for (the shutter button pressed on the camera, the second file of a
+    /// RAW+JPEG shot that came late, a shot from an AF retry): the camera keeps photos meant for
+    /// the computer in its own memory until they are collected, and stops shooting once that is
+    /// full. Let them go.
+    fn discard_pending(&mut self) {
+        while let Some(o) = self.pending.pop_front() {
+            if o.in_ram {
+                log::info!("letting go of a photo nobody asked for ({})", o.name);
+                let _ = self.raw(op::EOS_TRANSFER_COMPLETE, &[o.handle]);
+            }
+        }
     }
 
     // ---------- information ----------
@@ -509,7 +530,7 @@ impl Camera {
     pub fn set(&mut self, key: &str, value: &str) -> Result<Setting> {
         let c = resolve_code(key)?;
         let def = props::by_code(c);
-        if def.map_or(false, |d| !d.writable) {
+        if def.is_some_and(|d| !d.writable) {
             return Err(Error::ReadOnly(key.into()));
         }
         let st = self.props.get(&c).cloned().unwrap_or_default();
@@ -634,9 +655,15 @@ impl Camera {
     /// Run autofocus once (half press and release).
     pub fn autofocus(&mut self) -> Result<()> {
         if self.info.supports(op::EOS_REMOTE_RELEASE_ON) {
-            self.t
-                .transaction(op::EOS_REMOTE_RELEASE_ON, &[1, 0], DataPhase::None, T_LONG)?
-                .check("half press")?;
+            let r =
+                self.t
+                    .transaction(op::EOS_REMOTE_RELEASE_ON, &[1, 0], DataPhase::None, T_LONG)?;
+            // let go of the button even when focusing failed: a camera left half-pressed refuses
+            // the next shot
+            if !r.ok() {
+                let _ = self.raw(op::EOS_REMOTE_RELEASE_OFF, &[1]);
+                return Err(release_error(r.code));
+            }
             let _ = self.poll_events();
             self.op(op::EOS_REMOTE_RELEASE_OFF, &[1], "half release")?;
         } else {
@@ -649,7 +676,7 @@ impl Camera {
     pub fn capture(&mut self) -> Result<Photo> {
         let started = Instant::now();
         self.poll_events()?;
-        self.pending.clear();
+        self.discard_pending();
 
         // wait for a previous shot to finish writing
         let t0 = Instant::now();
@@ -657,7 +684,7 @@ impl Camera {
             std::thread::sleep(Duration::from_millis(50));
             self.poll_events()?;
         }
-        if self.opts.save_to == SaveTo::Computer && self.shots_left().map_or(false, |n| n < 100) {
+        if self.opts.save_to == SaveTo::Computer && self.shots_left().is_some_and(|n| n < 100) {
             self.tell_free_space()?;
         }
 
@@ -678,10 +705,18 @@ impl Camera {
             ));
         };
 
-        // RAW+JPEG gives two files; collect the second one too.
+        // RAW+JPEG gives two files; collect the second one too. A one-file quality (JPEG only, the
+        // booth's) doesn't wait for a second file that never comes: that cost 400 ms on every photo.
+        // Quality not known: wait as before.
+        let files = self
+            .props
+            .get(&code::IMAGE_FORMAT)
+            .and_then(|p| props::parse_quality(&p.raw))
+            .map_or(2, |q| q.0.len());
         let mut objs = vec![first];
+        objs.extend(self.pending.drain(..));
         let t1 = Instant::now();
-        while t1.elapsed() < Duration::from_millis(400) {
+        while objs.len() < files && t1.elapsed() < Duration::from_millis(400) {
             self.poll_events()?;
             objs.extend(self.pending.drain(..));
             if objs.len() >= 2 {
@@ -692,8 +727,19 @@ impl Camera {
 
         let mut jpeg: Option<(PendingObject, Vec<u8>)> = None;
         let mut raw: Option<Vec<u8>> = None;
-        for o in objs {
-            let data = self.download(&o)?;
+        let mut objs = objs.into_iter();
+        while let Some(o) = objs.next() {
+            let data = match self.download(&o) {
+                Ok(d) => d,
+                Err(e) => {
+                    // the other file of a RAW+JPEG pair would stay in the camera's memory
+                    if !e.is_fatal() {
+                        self.pending.extend(objs);
+                        self.discard_pending();
+                    }
+                    return Err(e);
+                }
+            };
             if o.format == FORMAT_JPEG || data.starts_with(&[0xFF, 0xD8]) {
                 jpeg = Some((o, data));
             } else if raw.is_none() {
@@ -817,6 +863,16 @@ impl Camera {
     }
 
     fn download(&mut self, o: &PendingObject) -> Result<Vec<u8>> {
+        let r = self.download_inner(o);
+        if o.in_ram && !matches!(&r, Err(e) if e.is_fatal()) {
+            // frees the camera's buffer; without this it stops after a few shots (also after a
+            // download that failed half way, or the next shots fail too)
+            let _ = self.raw(op::EOS_TRANSFER_COMPLETE, &[o.handle]);
+        }
+        r
+    }
+
+    fn download_inner(&mut self, o: &PendingObject) -> Result<Vec<u8>> {
         let mut size = o.size;
         if size == 0 {
             if let Ok(r) =
@@ -870,10 +926,6 @@ impl Camera {
                 data = r.data;
             }
         }
-        if o.in_ram {
-            // frees the camera's buffer; without this it stops after a few shots
-            let _ = self.raw(op::EOS_TRANSFER_COMPLETE, &[o.handle]);
-        }
         if data.is_empty() {
             return Err(Error::Capture("camera sent an empty file".into()));
         }
@@ -920,6 +972,8 @@ impl Camera {
         if self.last_event_poll.elapsed() > Duration::from_millis(1000) {
             // fewer interruptions between live view frames
             self.poll_events()?;
+            self.discard_pending();
+            self.keep_awake()?;
         }
         let r = self.t.transaction(
             op::EOS_GET_VIEWFINDER_DATA,
@@ -1069,7 +1123,7 @@ fn norm(s: &str) -> String {
         if let Some(r) = t.strip_prefix(p) {
             if r.chars()
                 .next()
-                .map_or(false, |c| c.is_ascii_digit() || c == '.')
+                .is_some_and(|c| c.is_ascii_digit() || c == '.')
             {
                 t = r.to_owned();
             }

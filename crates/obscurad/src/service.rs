@@ -3,6 +3,7 @@
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -12,10 +13,73 @@ use serde::Serialize;
 
 use crate::config::{Config, Connection};
 
+/// Why a photo could not be taken, with the HTTP status the booth gets for it.
+#[derive(Debug, Clone)]
+pub struct CaptureError {
+    /// 503 camera not connected / lost, 409 busy, 504 no answer in time, 502 the camera did not
+    /// take the picture (focus, lens cap, card ...)
+    pub status: u16,
+    pub message: String,
+}
+
+impl CaptureError {
+    fn new(status: u16, message: impl Into<String>) -> Self {
+        CaptureError {
+            status,
+            message: message.into(),
+        }
+    }
+    fn from_camera(e: &Error) -> Self {
+        let status = if e.is_fatal() {
+            503
+        } else if matches!(e, Error::Busy) {
+            409
+        } else {
+            502
+        };
+        CaptureError::new(status, e.to_string())
+    }
+}
+
+impl std::fmt::Display for CaptureError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+pub struct CaptureReq {
+    pub reply: Sender<Result<Captured, CaptureError>>,
+    /// When the asker stops waiting: a capture still in the queue by then is dropped, not shot
+    /// (no late surprise photo nobody gets).
+    pub deadline: Instant,
+    /// Set once the shutter is being pressed: the asker then waits for the photo even past the
+    /// deadline (the photo is taken either way, and a booth that gave up would shoot again).
+    pub started: Arc<AtomicBool>,
+}
+
+impl CaptureReq {
+    pub fn new(deadline: Instant) -> (CaptureReq, Receiver<Result<Captured, CaptureError>>) {
+        let (reply, rx) = channel();
+        (
+            CaptureReq {
+                reply,
+                deadline,
+                started: Arc::new(AtomicBool::new(false)),
+            },
+            rx,
+        )
+    }
+}
+
+/// How long a capture that already started may still take before the asker gives up anyway:
+/// AF try + shot without AF + download, with room to spare.
+const CAPTURE_RUNNING_GRACE: Duration = Duration::from_secs(30);
+/// A camera call that takes longer than this means the camera link hangs (Windows' camera driver
+/// has no time limit of its own). The longest legal call is a capture with a 60 s exposure.
+const STUCK_AFTER: Duration = Duration::from_secs(180);
+
 pub enum Cmd {
-    /// Take a photo. The Instant is when the asker stops waiting: a capture still in the queue by
-    /// then is dropped, not shot (no late surprise photo nobody gets).
-    Capture(Sender<Result<Captured, String>>, Instant),
+    Capture(CaptureReq),
     Set(String, String, Sender<Result<Setting, String>>),
     Autofocus(Sender<Result<(), String>>),
     Reconnect,
@@ -30,6 +94,12 @@ pub struct Captured {
     pub height: u32,
     pub bytes: Arc<Vec<u8>>,
     pub took_ms: u64,
+}
+
+impl std::fmt::Debug for Captured {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} ({} bytes)", self.file_name, self.bytes.len())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -86,7 +156,12 @@ pub struct Shared {
     frame_cv: Condvar,
     lv_demand: Mutex<Option<Instant>>,
     pub last_photo: Mutex<Option<Captured>>,
+    /// number of the newest frame ever published (kept when the frame is cleared)
+    newest_frame_no: AtomicU64,
     tx: Mutex<Sender<Cmd>>,
+    /// ms since `born` when the camera thread last came round its loop (see `stuck`)
+    heartbeat: AtomicU64,
+    born: Instant,
 }
 
 impl Shared {
@@ -107,6 +182,9 @@ impl Shared {
     pub fn next_frame(&self, after: Option<u64>, timeout: Duration) -> Option<(u64, Arc<Vec<u8>>)> {
         self.want_live_view();
         let g = self.frame.lock().unwrap();
+        // a frame number from before a restart of the service (or from nowhere): the numbers
+        // start again at 1, so waiting for one above it would show nothing for a long time
+        let after = after.filter(|a| *a <= self.newest_frame_no.load(Ordering::Relaxed));
         let (g, _) = self
             .frame_cv
             .wait_timeout_while(g, timeout, |f| match (f, after) {
@@ -115,14 +193,48 @@ impl Shared {
                 (Some(_), None) => false,
             })
             .unwrap();
-        g.clone().filter(|(n, _)| after.map_or(true, |a| *n > a))
+        g.clone().filter(|(n, _)| after.is_none_or(|a| *n > a))
     }
 
-    pub fn capture_blocking(&self, timeout: Duration) -> Result<Captured, String> {
-        let (tx, rx) = channel();
-        self.send(Cmd::Capture(tx, Instant::now() + timeout));
-        rx.recv_timeout(timeout)
-            .map_err(|_| "capture timed out".to_string())?
+    pub fn capture_blocking(&self, timeout: Duration) -> Result<Captured, CaptureError> {
+        let (req, rx) = CaptureReq::new(Instant::now() + timeout);
+        let started = req.started.clone();
+        self.send(Cmd::Capture(req));
+        match rx.recv_timeout(timeout) {
+            Ok(r) => r,
+            // the shutter is already being pressed: wait for that photo instead of dropping it
+            Err(RecvTimeoutError::Timeout) if started.load(Ordering::SeqCst) => {
+                rx.recv_timeout(CAPTURE_RUNNING_GRACE).unwrap_or_else(|_| {
+                    Err(CaptureError::new(
+                        504,
+                        "the camera did not finish the photo in time",
+                    ))
+                })
+            }
+            Err(RecvTimeoutError::Timeout) => Err(CaptureError::new(
+                504,
+                if self.stuck() {
+                    "the camera is not answering (camera link stuck)".to_string()
+                } else {
+                    "capture timed out: the camera was busy".to_string()
+                },
+            )),
+            Err(RecvTimeoutError::Disconnected) => {
+                Err(CaptureError::new(503, "camera service stopped"))
+            }
+        }
+    }
+
+    /// True when the camera thread has been inside one camera call for far too long: the link
+    /// to the camera hangs (only a restart of the service frees it).
+    pub fn stuck(&self) -> bool {
+        let beat = Duration::from_millis(self.heartbeat.load(Ordering::Relaxed));
+        self.born.elapsed().saturating_sub(beat) > STUCK_AFTER
+    }
+
+    fn beat(&self) {
+        self.heartbeat
+            .store(self.born.elapsed().as_millis() as u64, Ordering::Relaxed);
     }
 
     pub fn set_blocking(&self, key: &str, value: &str) -> Result<Setting, String> {
@@ -135,6 +247,33 @@ impl Shared {
     pub fn status(&self) -> Status {
         self.status.lock().unwrap().clone()
     }
+}
+
+/// Watches for a camera link that hangs inside one call (Windows' camera driver can, when the
+/// camera is pulled out mid-transfer): nothing but a restart frees it. `exit`: end the process so
+/// whoever runs it (the booth app) starts it again; otherwise only say so in the status.
+pub fn watchdog(shared: Arc<Shared>, exit: bool) {
+    let _ = std::thread::Builder::new()
+        .name("watchdog".into())
+        .spawn(move || loop {
+            std::thread::sleep(Duration::from_secs(5));
+            if !shared.stuck() {
+                continue;
+            }
+            log::error!(
+                "the camera has not answered for {} s (camera link stuck)",
+                STUCK_AFTER.as_secs()
+            );
+            if exit {
+                log::error!("restarting the camera service");
+                std::process::exit(3);
+            }
+            let mut s = shared.status.lock().unwrap();
+            s.message = "The camera link is stuck: unplug the camera, then restart Obscura".into();
+            s.last_error = s.message.clone();
+            drop(s);
+            std::thread::sleep(Duration::from_secs(55));
+        });
 }
 
 pub fn start(cfg: Config) -> Arc<Shared> {
@@ -177,7 +316,10 @@ pub fn start(cfg: Config) -> Arc<Shared> {
         frame_cv: Condvar::new(),
         lv_demand: Mutex::new(None),
         last_photo: Mutex::new(None),
+        newest_frame_no: AtomicU64::new(0),
         tx: Mutex::new(tx),
+        heartbeat: AtomicU64::new(0),
+        born: Instant::now(),
     });
     let s = shared.clone();
     std::thread::Builder::new()
@@ -189,8 +331,13 @@ pub fn start(cfg: Config) -> Arc<Shared> {
                 cam: None,
                 frame_no: 0,
                 fps_window: VecDeque::new(),
+                #[allow(clippy::default_constructed_unit_structs)] // (not a unit struct on Windows)
                 driver: crate::driver::Driver::default(),
                 read_ms: 0.0,
+                lv_errors: 0,
+                lv_retry_at: None,
+                lv_empty_since: None,
+                connected_at: Instant::now(),
             }
             .run(rx)
         })
@@ -206,7 +353,18 @@ struct Service {
     fps_window: VecDeque<Instant>,
     driver: crate::driver::Driver,
     read_ms: f32,
+    /// live view calls that failed in a row (camera in a menu, playback ...): retried slower and
+    /// slower, and the camera is reconnected if it keeps failing
+    lv_errors: u32,
+    lv_retry_at: Option<Instant>,
+    /// since when the camera has had no new live view frame ("not ready") in a row
+    lv_empty_since: Option<Instant>,
+    connected_at: Instant,
 }
+
+/// Live view failing this many times in a row (with the growing pauses: about half a minute)
+/// gets the camera reconnected.
+const LV_ERRORS_RECONNECT: u32 = 12;
 
 impl Service {
     fn run(mut self, rx: Receiver<Cmd>) {
@@ -218,8 +376,9 @@ impl Service {
         let mut last_cleanup = Instant::now();
 
         loop {
+            self.shared.beat();
             if self.cam.is_none() {
-                if last_attempt.map_or(true, |t| t.elapsed() > Duration::from_secs(2)) {
+                if last_attempt.is_none_or(|t| t.elapsed() > Duration::from_secs(2)) {
                     last_attempt = Some(Instant::now());
                     self.connect();
                 }
@@ -229,8 +388,10 @@ impl Service {
                         self.cfg = *c;
                         last_attempt = None;
                     }
-                    Ok(Cmd::Capture(r, _)) => {
-                        let _ = r.send(Err(self.not_connected()));
+                    Ok(Cmd::Capture(r)) => {
+                        let _ = r
+                            .reply
+                            .send(Err(CaptureError::new(503, self.not_connected())));
                     }
                     Ok(Cmd::Set(_, _, r)) => {
                         let _ = r.send(Err(self.not_connected()));
@@ -249,11 +410,20 @@ impl Service {
                 .lv_demand
                 .lock()
                 .unwrap()
-                .map_or(false, |t| t.elapsed() < Duration::from_secs(3));
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(3));
             let frame_gap =
                 Duration::from_millis(1000 / self.cfg.live_view_fps.clamp(1, 60) as u64);
+            // after live view errors: wait before the next try (the idle work goes on meanwhile)
+            let lv_paused = self.lv_retry_at.is_some_and(|t| Instant::now() < t);
+            let lv_wanted = lv_wanted && !lv_paused;
             let wait = if lv_wanted {
                 frame_gap.saturating_sub(last_frame.elapsed())
+            } else if lv_paused {
+                self.lv_retry_at
+                    .map_or(Duration::ZERO, |t| {
+                        t.saturating_duration_since(Instant::now())
+                    })
+                    .min(Duration::from_millis(200))
             } else {
                 Duration::from_millis(200)
             };
@@ -276,16 +446,26 @@ impl Service {
                                 } else {
                                     self.read_ms * 0.9 + ms * 0.1
                                 };
+                                self.lv_ok();
                                 self.publish_frame(jpeg);
                                 Ok(())
                             }
                             // no new frame yet: ask again very soon (not a whole frame later), so
-                            // each frame is picked up as soon as the camera has it
+                            // each frame is picked up as soon as the camera has it; a camera that
+                            // stays "not ready" for seconds (warming up, busy) is asked less often
                             Ok(None) => {
-                                last_frame = Instant::now() - frame_gap + Duration::from_millis(4);
+                                self.lv_errors = 0;
+                                let since = *self.lv_empty_since.get_or_insert(asked);
+                                let again = if since.elapsed() > Duration::from_secs(2) {
+                                    Duration::from_millis(50)
+                                } else {
+                                    Duration::from_millis(4)
+                                };
+                                last_frame = Instant::now() - frame_gap.saturating_sub(again);
                                 Ok(())
                             }
-                            Err(e) => Err(e),
+                            Err(e) if e.is_fatal() => Err(e),
+                            Err(e) => self.lv_failed(e),
                         }
                     } else {
                         let idle_lv = self
@@ -293,10 +473,12 @@ impl Service {
                             .lv_demand
                             .lock()
                             .unwrap()
-                            .map_or(true, |t| t.elapsed() > Duration::from_secs(15));
+                            .is_none_or(|t| t.elapsed() > Duration::from_secs(15));
                         if cam.is_live_view() && idle_lv {
                             log::info!("nobody is watching live view; turning it off");
                             let _ = cam.stop_live_view();
+                            // (an old frame must not be shown as live when a viewer comes back)
+                            *self.shared.frame.lock().unwrap() = None;
                         }
                         cam.tick()
                     }
@@ -316,6 +498,39 @@ impl Service {
                 cleanup_old(&self.cfg.photos_dir, self.cfg.keep_days);
             }
         }
+    }
+
+    fn lv_ok(&mut self) {
+        self.lv_errors = 0;
+        self.lv_retry_at = None;
+        self.lv_empty_since = None;
+    }
+
+    /// A live view call failed without the camera being lost (in a menu, playback, mode dial
+    /// moved, busy): try again later, slower each time (not 30 times a second, with a warning
+    /// each), and reconnect if it never works again.
+    fn lv_failed(&mut self, e: Error) -> obscura::Result<()> {
+        self.lv_errors += 1;
+        self.lv_empty_since = None;
+        let n = self.lv_errors;
+        if n == 1 || n.is_power_of_two() {
+            log::warn!("live view: {e} ({n} in a row)");
+        }
+        self.shared.status.lock().unwrap().last_error = format!("live view: {e}");
+        if n >= LV_ERRORS_RECONNECT {
+            // (not counted as the camera dropping off the USB driver: see Driver::lost)
+            log::warn!("live view keeps failing; reconnecting the camera");
+            self.lv_ok();
+            if let Some(cam) = self.cam.take() {
+                let _ = cam.close();
+            }
+            *self.shared.frame.lock().unwrap() = None;
+            self.set_state(State::Searching, "Live view keeps failing; reconnecting…");
+            return Ok(());
+        }
+        let pause = Duration::from_millis((100u64 << (n - 1).min(5)).min(3000));
+        self.lv_retry_at = Some(Instant::now() + pause);
+        Ok(())
     }
 
     fn not_connected(&self) -> String {
@@ -366,6 +581,8 @@ impl Service {
                 }
                 let link = cam.link_description();
                 self.cam = Some(cam);
+                self.connected_at = Instant::now();
+                self.lv_ok();
                 self.refresh_status();
                 if self.cfg.connection != Connection::Simulator {
                     self.driver
@@ -377,7 +594,7 @@ impl Service {
                 if !quiet {
                     log::warn!("connect failed: {e}");
                     if matches!(self.cfg.connection, Connection::Usb | Connection::Auto) {
-                        self.driver.open_failed(&e.to_string());
+                        self.driver.open_failed(&e);
                     }
                 }
                 self.set_state(State::Searching, &e.to_string());
@@ -399,7 +616,12 @@ impl Service {
     fn on_error(&mut self, e: Error) {
         if e.is_fatal() {
             log::error!("camera lost: {e}");
-            self.cam = None;
+            if let Some(cam) = self.cam.take() {
+                if self.cfg.connection != Connection::Simulator {
+                    self.driver
+                        .lost(&cam.link_description(), self.connected_at.elapsed());
+                }
+            }
             *self.shared.frame.lock().unwrap() = None;
             self.set_state(
                 State::Searching,
@@ -418,6 +640,7 @@ impl Service {
                 if let Some(c) = self.cam.take() {
                     let _ = c.close();
                 }
+                *self.shared.frame.lock().unwrap() = None;
                 self.set_state(State::Searching, "Reconnecting…");
             }
             Cmd::Configure(c) => {
@@ -425,8 +648,14 @@ impl Service {
                 if let Some(cam) = self.cam.take() {
                     let _ = cam.close();
                 }
+                *self.shared.frame.lock().unwrap() = None;
+                let host = if self.cfg.bind == "0.0.0.0" {
+                    "127.0.0.1"
+                } else {
+                    &self.cfg.bind
+                };
                 self.shared.status.lock().unwrap().api =
-                    format!("http://{}:{}", self.cfg.bind, self.cfg.port);
+                    format!("http://{}:{}", host, self.cfg.port);
                 self.set_state(State::Searching, "Applying new settings…");
             }
             Cmd::Autofocus(r) => {
@@ -440,19 +669,22 @@ impl Service {
                     Ok(s) => log::info!("{} = {}", s.name, s.value),
                     Err(e) => log::warn!("set {k}={v}: {e}"),
                 }
-                let fatal = res.as_ref().err().map_or(false, |e| e.is_fatal());
+                let fatal = res.as_ref().err().is_some_and(|e| e.is_fatal());
                 let _ = r.send(res.map_err(|e| e.to_string()));
                 self.refresh_status();
                 if fatal {
                     return Err(Error::Disconnected);
                 }
             }
-            Cmd::Capture(r, deadline) => {
-                if Instant::now() >= deadline {
+            Cmd::Capture(r) => {
+                if Instant::now() >= r.deadline {
                     log::warn!("capture dropped: the app stopped waiting for it before the camera was free");
-                    let _ = r.send(Err("capture request expired".into()));
+                    let _ = r
+                        .reply
+                        .send(Err(CaptureError::new(504, "capture request expired")));
                     return Ok(());
                 }
+                r.started.store(true, Ordering::SeqCst);
                 self.set_state(State::Capturing, "Taking a photo…");
                 let res = self.cam.as_mut().unwrap().capture();
                 let out = match res {
@@ -475,7 +707,7 @@ impl Service {
                             });
                         }
                         *self.shared.last_photo.lock().unwrap() = Some(c.clone());
-                        let _ = r.send(Ok(c));
+                        let _ = r.reply.send(Ok(c));
                     }
                     Err(e) => {
                         log::error!("capture failed: {e}");
@@ -485,7 +717,7 @@ impl Service {
                             s.last_error = e.to_string();
                         }
                         let fatal = e.is_fatal();
-                        let _ = r.send(Err(e.to_string()));
+                        let _ = r.reply.send(Err(CaptureError::from_camera(&e)));
                         if fatal {
                             return Err(e);
                         }
@@ -532,14 +764,20 @@ impl Service {
 
     fn publish_frame(&mut self, jpeg: Vec<u8>) {
         self.frame_no += 1;
-        *self.shared.frame.lock().unwrap() = Some((self.frame_no, Arc::new(jpeg)));
+        {
+            let mut f = self.shared.frame.lock().unwrap();
+            *f = Some((self.frame_no, Arc::new(jpeg)));
+            self.shared
+                .newest_frame_no
+                .store(self.frame_no, Ordering::Relaxed);
+        }
         self.shared.frame_cv.notify_all();
         let now = Instant::now();
         self.fps_window.push_back(now);
         while self
             .fps_window
             .front()
-            .map_or(false, |t| now.duration_since(*t) > Duration::from_secs(2))
+            .is_some_and(|t| now.duration_since(*t) > Duration::from_secs(2))
         {
             self.fps_window.pop_front();
         }
@@ -582,7 +820,7 @@ fn cleanup_old(dir: &std::path::Path, days: u32) {
             .and_then(|m| m.modified())
             .ok()
             .and_then(|t| t.elapsed().ok())
-            .map_or(false, |a| a > limit);
+            .is_some_and(|a| a > limit);
         if old && e.path().is_file() {
             let _ = std::fs::remove_file(e.path());
         }
@@ -620,4 +858,162 @@ fn timestamp() -> String {
         secs / 60 % 60,
         secs % 60
     )
+}
+
+#[cfg(test)]
+mod tests {
+    //! The service against the simulated R100, with the camera pulled out, hanging, busy and
+    //! refusing live view. One test: the simulator's trouble switch is global.
+    use super::*;
+    use obscura::transport::sim::fault::{self, Fault};
+
+    fn wait_for(what: &str, secs: u64, mut f: impl FnMut() -> bool) {
+        let t = Instant::now();
+        while !f() {
+            assert!(
+                t.elapsed() < Duration::from_secs(secs),
+                "timed out waiting for {what}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    #[test]
+    fn camera_trouble() {
+        let dir = std::env::temp_dir().join(format!("obscura-test-{}", std::process::id()));
+        let cfg = Config {
+            connection: Connection::Simulator,
+            photos_dir: dir.clone(),
+            ..Config::default()
+        };
+        let sh = start(cfg);
+        wait_for("ready", 20, || sh.status().state == State::Ready);
+
+        // live view, and a frame number from an earlier run of the service is not waited on
+        let (n, _) = sh.next_frame(None, Duration::from_secs(5)).expect("frame");
+        let t = Instant::now();
+        let (m, _) = sh
+            .next_frame(Some(n + 1_000_000), Duration::from_secs(3))
+            .expect("frame for a stale number");
+        assert!(m >= n && t.elapsed() < Duration::from_secs(1));
+
+        // two captures at once: both photos, one after the other, while live view runs
+        let a = {
+            let sh = sh.clone();
+            std::thread::spawn(move || sh.capture_blocking(Duration::from_secs(60)))
+        };
+        let b = sh.capture_blocking(Duration::from_secs(60));
+        let a = a.join().unwrap();
+        let (a, b) = (a.expect("capture a"), b.expect("capture b"));
+        assert_ne!(a.file_name, b.file_name);
+        assert!(sh.next_frame(None, Duration::from_secs(5)).is_some());
+
+        // a capture whose asker already gave up is not shot
+        let (req, rx) = CaptureReq::new(Instant::now());
+        sh.send(Cmd::Capture(req));
+        let e = rx
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(e.status, 504, "{e}");
+
+        // busy camera: 409, camera stays connected
+        fault::set(Fault::Busy);
+        let e = sh.capture_blocking(Duration::from_secs(30)).unwrap_err();
+        assert_eq!(e.status, 409, "{e}");
+        fault::set(Fault::None);
+        assert_eq!(sh.status().state, State::Ready);
+
+        // unplugged in the middle of live view: lost, no stale frame, captures fail at once (503)
+        let _ = sh.next_frame(None, Duration::from_secs(5));
+        fault::set(Fault::Unplugged);
+        wait_for("searching", 10, || sh.status().state == State::Searching);
+        assert!(
+            sh.latest_frame().is_none(),
+            "stale frame kept after the camera was lost"
+        );
+        let t = Instant::now();
+        let e = sh.capture_blocking(Duration::from_secs(30)).unwrap_err();
+        assert_eq!(e.status, 503, "{e}");
+        assert!(t.elapsed() < Duration::from_secs(3));
+        // plugged in again: back by itself, live view too
+        fault::set(Fault::None);
+        wait_for("ready again", 20, || sh.status().state == State::Ready);
+        assert!(sh.next_frame(None, Duration::from_secs(5)).is_some());
+
+        // the camera link hangs in the middle of live view: a capture gives up at its deadline
+        // with 504 (and is not shot later); when the link comes back, so does the camera
+        let _ = sh.next_frame(None, Duration::from_secs(5));
+        fault::set(Fault::Hang);
+        std::thread::sleep(Duration::from_millis(300));
+        let t = Instant::now();
+        let e = sh.capture_blocking(Duration::from_secs(5)).unwrap_err();
+        assert_eq!(e.status, 504, "{e}");
+        assert!(t.elapsed() < Duration::from_secs(7));
+        assert!(!sh.stuck());
+        let shots = sh.status().captures;
+        fault::set(Fault::None);
+        wait_for("ready after the hang", 20, || {
+            sh.status().state == State::Ready
+        });
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(
+            sh.status().captures,
+            shots,
+            "a capture nobody waits for was shot"
+        );
+
+        // live view refused (camera in a menu): backs off, says why, and comes back by itself
+        fault::set(Fault::LiveViewRefused);
+        wait_for("live view error shown", 10, || {
+            let _ = sh.next_frame(None, Duration::from_millis(100));
+            sh.status().last_error.contains("live view")
+        });
+        let before = sh.latest_frame().map(|f| f.0).unwrap_or(0);
+        fault::set(Fault::None);
+        wait_for("live view back", 15, || {
+            sh.next_frame(Some(before), Duration::from_millis(500))
+                .is_some()
+        });
+        assert_eq!(sh.status().state, State::Ready);
+
+        // the HTTP API on top: status codes the booth acts on, and other web pages kept out
+        let port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        crate::http::serve(sh.clone(), "127.0.0.1", port).unwrap();
+        let ask = |req: &str| -> String {
+            use std::io::{Read, Write};
+            let mut c = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            c.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+            c.write_all(req.as_bytes()).unwrap();
+            let mut out = Vec::new();
+            let _ = c.read_to_end(&mut out);
+            String::from_utf8_lossy(&out[..out.len().min(400)]).into_owned()
+        };
+        let r = ask("POST /api/capture?timeout=15 HTTP/1.1\r\nHost: localhost\r\nOrigin: http://evil.com\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+        assert!(r.starts_with("HTTP/1.1 403"), "{r}");
+        let r = ask("GET /?CMD=Capture HTTP/1.1\r\nHost: localhost\r\nSec-Fetch-Site: cross-site\r\nSec-Fetch-Mode: no-cors\r\nConnection: close\r\n\r\n");
+        assert!(r.starts_with("HTTP/1.1 403"), "{r}");
+        let r = ask(
+            "GET /api/status HTTP/1.1\r\nHost: attacker.example:5513\r\nConnection: close\r\n\r\n",
+        );
+        assert!(r.starts_with("HTTP/1.1 403"), "{r}");
+        let r = ask("GET /api/liveview.jpg?after=99999999 HTTP/1.1\r\nHost: localhost\r\nOrigin: app://booth\r\nConnection: close\r\n\r\n");
+        assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+        let r = ask("POST /api/capture?timeout=15 HTTP/1.1\r\nHost: localhost\r\nOrigin: app://booth\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+        assert!(
+            r.starts_with("HTTP/1.1 200") && r.contains("X-Photo-Name"),
+            "{r}"
+        );
+        fault::set(Fault::Unplugged);
+        wait_for("searching", 10, || sh.status().state == State::Searching);
+        let r = ask("POST /api/capture?timeout=15 HTTP/1.1\r\nHost: localhost\r\nOrigin: app://booth\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+        assert!(r.starts_with("HTTP/1.1 503"), "{r}");
+        fault::set(Fault::None);
+        wait_for("ready again", 20, || sh.status().state == State::Ready);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

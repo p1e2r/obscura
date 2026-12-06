@@ -6,8 +6,14 @@
 //! may start it. This module only asks for it:
 //!
 //!   - camera found through WPD, swap wanted  -> request "winusb" and start the task
-//!   - camera on WinUSB but Obscura can't open it for a long while -> request "restore" (back to
-//!     Windows' driver, so the camera keeps working) and stop asking for WinUSB on this PC
+//!   - camera on WinUSB but Obscura can't open it for a long while, or every connection dies
+//!     straight away -> request "restore" (back to Windows' driver, so the camera keeps working)
+//!     and stop asking for WinUSB on this PC
+//!   - the switch was asked for a few times and the camera still comes back on Windows' driver
+//!     -> stop asking (each try restarts the camera, which must not happen every few minutes
+//!     in the middle of a guest's session)
+//!   - "keep Windows' driver" chosen in the settings but the camera is on WinUSB (the task also
+//!     runs at logon) -> request "restore" once
 //!
 //! The task reads one word from `%ProgramData%\ObscuraDriver\request\mode.txt`.
 
@@ -25,6 +31,12 @@ mod imp {
     /// Set once Obscura gave up on WinUSB on this PC (kept across restarts).
     fn gave_up_file() -> PathBuf {
         base().join("request").join("keep-windows-driver.txt")
+    }
+    /// What the keep file says when it is there because of the settings (not a failure): taken
+    /// away again when the settings ask for WinUSB.
+    const CHOSEN: &str = "chosen in the Obscura settings";
+    fn give_up(why: &str) {
+        let _ = std::fs::write(gave_up_file(), format!("{why}\r\n"));
     }
     pub fn installed() -> bool {
         base().join("camera-driver.ps1").exists()
@@ -61,54 +73,128 @@ mod imp {
         }
     }
 
+    /// Switch requests after which the camera is still on Windows' driver: give up.
+    const MAX_SWITCH_REQUESTS: u32 = 3;
+
     #[derive(Default)]
     pub struct Driver {
         last_request: Option<Instant>,
+        /// switches to WinUSB asked for by this run of Obscura
+        requests: u32,
+        restore_asked: bool,
         /// first and latest failure to open a camera on WinUSB, in a row
         failing_since: Option<Instant>,
         fails: u32,
+        /// connections on WinUSB in a row that died within seconds
+        short_sessions: u32,
+        last_restore: Option<Instant>,
     }
 
     impl Driver {
+        /// Back to Windows' driver for good (until someone deletes the keep file); asked again
+        /// at most every 10 minutes while the camera is still stuck on WinUSB.
+        fn restore(&mut self, why: &str) {
+            if !gave_up() {
+                give_up(why);
+            }
+            if self
+                .last_restore
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(600))
+            {
+                return;
+            }
+            self.last_restore = Some(Instant::now());
+            run_task("restore");
+        }
+
         /// Connected. `link` is the transport description ("... (Windows driver)" for WPD).
         pub fn connected(&mut self, link: &str, want_winusb: bool) {
             self.failing_since = None;
             self.fails = 0;
-            if !link.contains("(Windows driver)") || !want_winusb || gave_up() {
+            let on_wpd = link.contains("(Windows driver)");
+            if !installed() {
+                if on_wpd && want_winusb {
+                    log::info!("camera uses Windows' driver; run Booth Setup to switch it to the faster WinUSB driver");
+                }
                 return;
             }
-            if !installed() {
-                log::info!("camera uses Windows' driver; run Booth Setup to switch it to the faster WinUSB driver");
+            if want_winusb {
+                // the settings asked for Windows' driver before, and now for WinUSB again
+                if std::fs::read_to_string(gave_up_file()).is_ok_and(|s| s.contains(CHOSEN)) {
+                    let _ = std::fs::remove_file(gave_up_file());
+                }
+            } else {
+                if !on_wpd && !self.restore_asked {
+                    self.restore_asked = true;
+                    log::info!("camera is on WinUSB but the settings ask for Windows' driver: switching it back");
+                    give_up(CHOSEN);
+                    run_task("restore");
+                }
+                return;
+            }
+            if !on_wpd || gave_up() {
                 return;
             }
             if self
                 .last_request
-                .map_or(false, |t| t.elapsed() < Duration::from_secs(600))
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(600))
             {
                 return;
             }
+            if self.requests >= MAX_SWITCH_REQUESTS {
+                log::warn!("the camera is still on Windows' driver after {} switches to WinUSB; keeping Windows' driver", self.requests);
+                give_up("the switch to WinUSB did not take on this PC");
+                return;
+            }
             self.last_request = Some(Instant::now());
+            self.requests += 1;
             log::info!("camera uses Windows' driver (slower live view): switching it to WinUSB");
             run_task("winusb");
         }
 
+        /// The camera was lost after `connected_for`. Connections on WinUSB that keep dying
+        /// within seconds mean WinUSB does not work with this camera/PC.
+        pub fn lost(&mut self, link: &str, connected_for: Duration) {
+            if link.contains("(Windows driver)") || !installed() {
+                return;
+            }
+            if connected_for > Duration::from_secs(30) {
+                self.short_sessions = 0;
+                return;
+            }
+            self.short_sessions += 1;
+            if self.short_sessions >= 6 {
+                self.short_sessions = 0;
+                log::error!("the camera keeps dropping on WinUSB; going back to Windows' driver");
+                self.restore(
+                    "Obscura could not use the camera on WinUSB on this PC (it kept dropping)",
+                );
+            }
+        }
+
         /// A connect attempt failed with something other than "no camera".
-        pub fn open_failed(&mut self, err: &str) {
-            if !installed() || gave_up() || !super::on_winusb() {
+        pub fn open_failed(&mut self, e: &obscura::Error) {
+            // only what says the driver can't be used: a camera that answers "busy" or refuses
+            // remote mode (in a menu, playback) works fine, it is just not ready yet
+            if !matches!(
+                e,
+                obscura::Error::Usb(_) | obscura::Error::Timeout(_) | obscura::Error::Protocol(_)
+            ) {
+                return;
+            }
+            let err = e.to_string();
+            // (also after giving up before: a restore that was lost or failed is asked for again)
+            if !installed() || !super::on_winusb() {
                 return;
             }
             let since = *self.failing_since.get_or_insert_with(Instant::now);
             self.fails += 1;
             // ~2 s between attempts: a minute and a half of failures in a row
             if self.fails >= 30 && since.elapsed() > Duration::from_secs(90) {
-                log::error!("camera on WinUSB but it can't be opened ({err}); going back to Windows' driver");
-                let _ = std::fs::write(
-                    gave_up_file(),
-                    "Obscura could not use the camera on WinUSB on this PC\r\n",
-                );
-                run_task("restore");
                 self.failing_since = None;
                 self.fails = 0;
+                log::error!("camera on WinUSB but it can't be opened ({err}); going back to Windows' driver");
+                self.restore("Obscura could not use the camera on WinUSB on this PC");
             }
         }
     }
@@ -132,5 +218,6 @@ pub struct Driver;
 #[cfg(not(windows))]
 impl Driver {
     pub fn connected(&mut self, _link: &str, _want_winusb: bool) {}
-    pub fn open_failed(&mut self, _err: &str) {}
+    pub fn lost(&mut self, _link: &str, _connected_for: std::time::Duration) {}
+    pub fn open_failed(&mut self, _e: &obscura::Error) {}
 }

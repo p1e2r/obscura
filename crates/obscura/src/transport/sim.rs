@@ -11,6 +11,52 @@ use crate::canon::props::{self, code, QualityPart};
 use crate::error::Result;
 use crate::ptp::{op, rc, u32_at, DeviceInfo, Response, VENDOR_CANON};
 
+/// Trouble the simulated camera can be told to have, for testing what happens when a real
+/// camera is unplugged, hangs, is busy or refuses live view. Global: one simulated camera at a time.
+pub mod fault {
+    use std::sync::Mutex;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Fault {
+        None,
+        /// Cable pulled / battery died / camera asleep: every call fails, and it can't be opened.
+        Unplugged,
+        /// The driver stops answering (seen with Windows' camera driver): calls block until the
+        /// fault is cleared, then fail as disconnected.
+        Hang,
+        /// The shutter release answers "busy".
+        Busy,
+        /// Live view refused (camera in a menu or playback).
+        LiveViewRefused,
+    }
+
+    static FAULT: Mutex<Fault> = Mutex::new(Fault::None);
+    static LV_DELAY_MS: Mutex<u64> = Mutex::new(25);
+    static PRESSES: Mutex<u32> = Mutex::new(0);
+
+    /// Someone presses the shutter button on the camera itself.
+    pub fn press_shutter_button() {
+        *PRESSES.lock().unwrap() += 1;
+    }
+    pub(super) fn take_presses() -> u32 {
+        std::mem::take(&mut *PRESSES.lock().unwrap())
+    }
+
+    pub fn set(f: Fault) {
+        *FAULT.lock().unwrap() = f;
+    }
+    pub fn get() -> Fault {
+        *FAULT.lock().unwrap()
+    }
+    /// How long one live view frame takes to arrive (Windows' camera driver is slow).
+    pub fn set_live_view_delay_ms(ms: u64) {
+        *LV_DELAY_MS.lock().unwrap() = ms;
+    }
+    pub fn live_view_delay_ms() -> u64 {
+        *LV_DELAY_MS.lock().unwrap()
+    }
+}
+
 const CAPTURE_W: u16 = 3000;
 const CAPTURE_H: u16 = 2000;
 const LV_W: u16 = 960;
@@ -22,6 +68,8 @@ pub struct SimTransport {
     queue: Vec<u8>,
     initial_sent: bool,
     objects: HashMap<u32, Vec<u8>>,
+    /// photos for the computer still in the camera's memory (it holds only a few)
+    in_ram: std::collections::HashSet<u32>,
     next_handle: u32,
     shots: u32,
     start: Instant,
@@ -127,6 +175,7 @@ impl SimTransport {
             queue: Vec::new(),
             initial_sent: false,
             objects: HashMap::new(),
+            in_ram: Default::default(),
             next_handle: 0x9000_0001,
             shots: 0,
             start: Instant::now(),
@@ -261,6 +310,7 @@ impl SimTransport {
         self.next_handle += 1;
         let name = format!("IMG_{:04}.JPG", self.shots);
         if self.get_u32(code::CAPTURE_DESTINATION) == props::DEST_PC {
+            self.in_ram.insert(h);
             self.queue
                 .extend(build::object_transfer(h, 0x3801, jpeg.len() as u32, &name));
         } else {
@@ -304,6 +354,31 @@ impl Transport for SimTransport {
             })
         };
         let p = |i: usize| params.get(i).copied().unwrap_or(0);
+        match fault::get() {
+            fault::Fault::Unplugged => return Err(crate::error::Error::Disconnected),
+            fault::Fault::Hang => {
+                while fault::get() == fault::Fault::Hang {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                return Err(crate::error::Error::Disconnected);
+            }
+            fault::Fault::Busy if opcode == op::EOS_REMOTE_RELEASE_ON => {
+                return Ok(Response {
+                    code: rc::DEVICE_BUSY,
+                    ..Default::default()
+                })
+            }
+            fault::Fault::LiveViewRefused if opcode == op::EOS_GET_VIEWFINDER_DATA => {
+                return Ok(Response {
+                    code: rc::CANON_OPERATION_REFUSED,
+                    ..Default::default()
+                })
+            }
+            _ => {}
+        }
+        for _ in 0..fault::take_presses() {
+            self.shoot();
+        }
         match opcode {
             op::GET_DEVICE_INFO => ok(Self::device_info().encode()),
             op::OPEN_SESSION
@@ -346,6 +421,13 @@ impl Transport for SimTransport {
             op::EOS_REMOTE_RELEASE_ON => {
                 std::thread::sleep(Duration::from_millis(if p(0) == 1 { 120 } else { 30 }));
                 if p(0) & 2 != 0 {
+                    // like the real camera: its memory for photos to the computer is full
+                    if self.in_ram.len() >= 4 {
+                        return Ok(Response {
+                            code: rc::CANON_CANNOT_MAKE_OBJECT,
+                            ..Default::default()
+                        });
+                    }
                     self.queue.extend(build::status(1));
                     self.shoot();
                     self.queue.extend(build::status(0));
@@ -384,6 +466,7 @@ impl Transport for SimTransport {
             },
             op::EOS_TRANSFER_COMPLETE => {
                 self.objects.remove(&p(0));
+                self.in_ram.remove(&p(0));
                 ok(vec![])
             }
             op::EOS_GET_VIEWFINDER_DATA => {
@@ -395,7 +478,7 @@ impl Transport for SimTransport {
                         ..Default::default()
                     });
                 }
-                std::thread::sleep(Duration::from_millis(25));
+                std::thread::sleep(Duration::from_millis(fault::live_view_delay_ms()));
                 let jpeg = scene(
                     LV_W,
                     LV_H,

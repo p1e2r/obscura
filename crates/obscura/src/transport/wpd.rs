@@ -109,11 +109,7 @@ impl WpdTransport {
         let cams = list()?;
         let cam = cams
             .into_iter()
-            .find(|c| {
-                filter.map_or(true, |f| {
-                    f.is_empty() || c.id.contains(f) || c.name.contains(f)
-                })
-            })
+            .find(|c| filter.is_none_or(|f| f.is_empty() || c.id.contains(f) || c.name.contains(f)))
             .ok_or_else(|| {
                 Error::NotFound(
                     "no Canon camera in Windows devices (is it switched on and plugged in?)".into(),
@@ -196,10 +192,13 @@ impl WpdTransport {
             r.GetIPortableDevicePropVariantCollectionValue(&WPD_PROPERTY_MTP_EXT_RESPONSE_PARAMS)
         {
             let mut n = 0u32;
-            let _ = c.GetCount(&mut n);
+            // (the bindings say *const, but these are written to: pass pointers made from *mut)
+            let _ = c.GetCount(std::ptr::addr_of_mut!(n) as *const u32);
             for i in 0..n {
                 let mut pv = PROPVARIANT::default();
-                if c.GetAt(i, &mut pv).is_ok() {
+                if c.GetAt(i, std::ptr::addr_of_mut!(pv) as *const PROPVARIANT)
+                    .is_ok()
+                {
                     params.push((*pv.Anonymous.Anonymous).Anonymous.ulVal);
                     let _ = PropVariantClear(&mut pv);
                 }

@@ -93,7 +93,7 @@ impl UsbTransport {
             .map_err(|e| Error::Usb(e.to_string()))?;
         let info = devices
             .filter(|d| d.vendor_id() == CANON_VID && d.interfaces().any(|i| i.class() == 6))
-            .find(|d| serial.map_or(true, |s| s.is_empty() || d.serial_number() == Some(s)))
+            .find(|d| serial.is_none_or(|s| s.is_empty() || d.serial_number() == Some(s)))
             .ok_or_else(|| Error::NotFound("no Canon camera on USB (is it switched on?)".into()))?;
         let iface_no = info
             .interfaces()
@@ -171,7 +171,7 @@ impl UsbTransport {
         map_status(c.status, "write")?;
         // A transfer that is an exact multiple of the packet size needs a
         // zero-length packet so the camera knows it ended.
-        if !bytes.is_empty() && bytes.len() % self.max_packet == 0 {
+        if !bytes.is_empty() && bytes.len().is_multiple_of(self.max_packet) {
             let z = self.ep_out.allocate(0);
             map_status(self.ep_out.transfer_blocking(z, timeout).status, "write")?;
         }

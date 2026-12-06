@@ -95,7 +95,7 @@ Default address `http://127.0.0.1:5513` (set `bind` to `0.0.0.0` to allow other 
 |---|---|---|
 | GET | `/` | Status page (live view, test shot, settings) |
 | GET | `/api/status` | Service and camera state, battery, shots left, all settings |
-| POST | `/api/capture` | Press the shutter; returns the full-size JPEG (`X-Photo-Name/Width/Height` headers). `?format=json` returns info + `/image/<name>` URL instead |
+| POST | `/api/capture` | Press the shutter; returns the full-size JPEG (`X-Photo-Name/Width/Height` headers). `?format=json` returns info + `/image/<name>` URL instead. `?timeout=<s>` (5-120, default 30): a capture still waiting for the camera after that is dropped, not shot later; one already under way is waited for (up to 30 s more). Errors (`{"ok":false,"error":…}`): 503 no camera (unplugged, off, battery, lost), 409 camera busy, 504 no answer in time, 502 the camera did not take the picture (focus, lens cap, card) |
 | GET | `/api/last` | Last photo |
 | GET | `/api/liveview.mjpg` | MJPEG live view stream (use as an `<img src>`) |
 | GET | `/api/liveview.jpg` | One live view frame |
