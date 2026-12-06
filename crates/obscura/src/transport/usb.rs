@@ -63,15 +63,16 @@ pub fn list() -> Result<Vec<UsbCameraInfo>> {
         .map(|d| UsbCameraInfo {
             vendor_id: d.vendor_id(),
             product_id: d.product_id(),
-            product: d
-                .product_string()
-                .map(str::to_owned)
+            // (the USB product string is just "Canon Digital Camera": name it by product id first)
+            product: crate::canon::models::usb_name(d.product_id())
                 .or_else(|| {
                     KNOWN_PIDS
                         .iter()
                         .find(|p| p.0 == d.product_id())
-                        .map(|p| p.1.to_owned())
+                        .map(|p| p.1)
                 })
+                .map(str::to_owned)
+                .or_else(|| d.product_string().map(str::to_owned))
                 .unwrap_or_else(|| format!("Canon {:04x}", d.product_id())),
             serial: d.serial_number().unwrap_or("").to_owned(),
             location: location_of(&d),

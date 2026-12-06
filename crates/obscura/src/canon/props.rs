@@ -940,7 +940,12 @@ pub fn quality_label(q: &[QualityPart]) -> String {
                 2 => " Normal",
                 _ => "",
             };
-            format!("{size}{comp} JPEG")
+            match p.kind {
+                1 => format!("{size}{comp} JPEG"),
+                // HEIF (R50 with HDR PQ on) and anything else: the type's wire value is not
+                // confirmed, so it is shown as a number
+                k => format!("{size}{comp} (type {k})"),
+            }
         }
     };
     let mut parts: Vec<&QualityPart> = q.iter().collect();
@@ -1049,6 +1054,18 @@ pub fn pick_quality(
     current: &[QualityPart],
     size: PhotoSize,
 ) -> Option<Quality> {
+    pick_quality_for(offered, current, size, None)
+}
+
+/// [`pick_quality`] for a body whose JPEG sizes are known: `small_order` lists the size codes to
+/// try for [`PhotoSize::Small`], best first (see `models::Model::small_order`); after them the
+/// usual order is tried.
+pub fn pick_quality_for(
+    offered: &[Quality],
+    current: &[QualityPart],
+    size: PhotoSize,
+    small_order: Option<&[u32]>,
+) -> Option<Quality> {
     let jpeg_only = |q: &Quality, size: u32, comp: u32| {
         q.len() == 1 && q[0].kind == 1 && q[0].size == size && q[0].compression == comp
     };
@@ -1056,14 +1073,20 @@ pub fn pick_quality(
         PhotoSize::Camera => None,
         PhotoSize::Small => {
             // S1 first; older bodies: S, M2, M, M1. Fine before Normal. One file only.
-            for sz in [0xe, 2, 6, 1, 5] {
+            let order: Vec<u32> = small_order
+                .unwrap_or(&[])
+                .iter()
+                .copied()
+                .chain([0xe, 2, 6, 1, 5])
+                .collect();
+            for sz in order {
                 for comp in [3, 2] {
                     if let Some(q) = offered.iter().find(|q| jpeg_only(q, sz, comp)) {
                         return (q.as_slice() != current).then(|| q.clone());
                     }
                 }
             }
-            pick_quality(offered, current, PhotoSize::Large)
+            pick_quality_for(offered, current, PhotoSize::Large, None)
         }
         PhotoSize::Large => {
             let best = offered.iter().max_by_key(|q| jpeg_rank(q))?;

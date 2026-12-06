@@ -2,7 +2,7 @@
 //!
 //!   obscurad                 window + API (default)
 //!   obscurad --headless      API only (run as a background service)
-//!   obscurad --sim           use the simulated camera
+//!   obscurad --sim           use the simulated camera (--sim-model r50 for an R50)
 //!   obscurad --wifi 1.2.3.4  connect over Wi-Fi
 //!   obscurad --port 5513     HTTP port (5513 = digiCamControl's)
 //!   obscurad --list          list cameras on USB and exit
@@ -69,6 +69,12 @@ fn main() {
     let mut cfg = Config::load(&cfg_path);
     if has("--sim") {
         cfg.connection = Connection::Simulator;
+    }
+    if let Some(m) = val("--sim-model").or_else(|| std::env::var("OBSCURA_SIM_MODEL").ok()) {
+        match obscura::transport::sim::SimModel::parse(&m) {
+            Some(m) => obscura::transport::sim::set_default_model(m),
+            None => eprintln!("unknown simulated model {m:?} (r100, r50, r50-hdr)"),
+        }
     }
     if let Some(h) = val("--wifi") {
         cfg.connection = Connection::Wifi;
@@ -180,6 +186,7 @@ USAGE: obscurad [options]
 
   --headless        no window, API only
   --sim             use the simulated camera
+  --sim-model <m>   which body it simulates: r100 (default), r50, r50-hdr (R50 with HDR PQ on)
   --usb             USB only
   --wifi <ip>       connect over Wi-Fi (camera in 'Connect to EOS Utility' mode)
   --port <n>        HTTP port (default 5513, digiCamControl compatible)

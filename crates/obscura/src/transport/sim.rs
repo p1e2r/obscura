@@ -1,6 +1,6 @@
-//! A simulated EOS R100 that speaks the same Canon PTP dialect as the real
-//! camera, so the whole stack (library, daemon, booth) can be tested without
-//! hardware. Live view is an animated test scene; captures are real JPEGs.
+//! A simulated Canon EOS body (R100 by default, or R50) that speaks the same Canon PTP dialect as
+//! the real camera, so the whole stack (library, daemon, booth) can be tested without hardware.
+//! Live view is an animated test scene; captures are real JPEGs.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -57,10 +57,60 @@ pub mod fault {
     }
 }
 
-/// Photo size for the image quality set, like the R100 (JPEG part of a RAW+JPEG).
+/// Which body the simulator pretends to be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SimModel {
+    /// EOS R100 (USB 04A9:3312): one batch of properties, JPEG/RAW/C-RAW.
+    R100,
+    /// EOS R50 (USB 04A9:330D): DeviceInfo as the R50 reports it ("Canon.Inc", firmware 3-1.2.0,
+    /// CR3/HEIF/MP4 capture formats), properties in two batches.
+    R50,
+    /// EOS R50 with HDR PQ shooting on: HEIF instead of JPEG.
+    R50HdrPq,
+}
+
+impl SimModel {
+    pub fn parse(s: &str) -> Option<SimModel> {
+        let s = s.trim().to_ascii_lowercase().replace(['-', '_', ' '], "");
+        Some(
+            match s.trim_start_matches("canon").trim_start_matches("eos") {
+                "" | "r100" => SimModel::R100,
+                "r50" => SimModel::R50,
+                "r50hdr" | "r50hdrpq" => SimModel::R50HdrPq,
+                _ => return None,
+            },
+        )
+    }
+    pub fn usb_pid(self) -> u16 {
+        match self {
+            SimModel::R100 => 0x3312,
+            SimModel::R50 | SimModel::R50HdrPq => 0x330D,
+        }
+    }
+    fn is_r50(self) -> bool {
+        self != SimModel::R100
+    }
+}
+
+static DEFAULT_MODEL: std::sync::Mutex<SimModel> = std::sync::Mutex::new(SimModel::R100);
+
+/// The body [`crate::Camera::open_sim`] simulates (R100 unless set).
+pub fn set_default_model(m: SimModel) {
+    *DEFAULT_MODEL.lock().unwrap() = m;
+}
+pub fn default_model() -> SimModel {
+    *DEFAULT_MODEL.lock().unwrap()
+}
+
+/// HEIF image type in the image-format property. Not confirmed on a real body: Canon's PTP
+/// encoding of HEIF is not public; only "not JPEG" matters to Obscura.
+const KIND_HEIF: u32 = 8;
+const FORMAT_HEIF: u16 = 0xB10B;
+
+/// Photo size for the image quality set, like the R100 and R50 (JPEG part of a RAW+JPEG).
 fn capture_size(quality: &[u8]) -> (u16, u16) {
     let size = props::parse_quality(quality)
-        .and_then(|(q, _)| q.into_iter().find(|p| p.kind == 1))
+        .and_then(|(q, _)| q.into_iter().find(|p| p.kind == 1 || p.kind == KIND_HEIF))
         .map_or(0, |p| p.size);
     match size {
         1 => (3984, 2656),
@@ -73,6 +123,9 @@ const LV_W: u16 = 960;
 const LV_H: u16 = 640;
 
 pub struct SimTransport {
+    model: SimModel,
+    /// properties the camera sends with its second batch of events (R50)
+    later: Vec<u8>,
     props: HashMap<u16, Vec<u8>>,
     allowed: Vec<(u16, Vec<u32>)>,
     queue: Vec<u8>,
@@ -92,7 +145,12 @@ impl Default for SimTransport {
 }
 
 impl SimTransport {
+    /// A simulated R100.
     pub fn new() -> Self {
+        Self::with_model(SimModel::R100)
+    }
+
+    pub fn with_model(model: SimModel) -> Self {
         let mut p: HashMap<u16, Vec<u8>> = HashMap::new();
         let u = |v: u32| v.to_le_bytes().to_vec();
         p.insert(code::AE_MODE, u(3)[..2].to_vec());
@@ -123,8 +181,22 @@ impl SimTransport {
                 compression: 2,
             }]),
         );
+        if model == SimModel::R50HdrPq {
+            p.insert(
+                code::IMAGE_FORMAT,
+                props::encode_quality(&[QualityPart {
+                    kind: KIND_HEIF,
+                    size: 0,
+                    compression: 3,
+                }]),
+            );
+        }
         p.insert(code::LENS_NAME, b"RF-S18-45mm F4.5-6.3 IS STM\0".to_vec());
-        p.insert(code::SERIAL_NUMBER, b"SIM000R100\0".to_vec());
+        let serial = match model {
+            SimModel::R100 => "SIM000R100\0",
+            _ => "SIM0000R50\0",
+        };
+        p.insert(code::SERIAL_NUMBER, serial.as_bytes().to_vec());
         p.insert(code::OWNER, b"\0".to_vec());
         p.insert(code::ARTIST, b"\0".to_vec());
         p.insert(code::COPYRIGHT, b"\0".to_vec());
@@ -180,6 +252,8 @@ impl SimTransport {
             (code::ALO, vec![0x10000, 0x10101, 0x10202, 0x10303]),
         ];
         SimTransport {
+            model,
+            later: Vec::new(),
             props: p,
             allowed,
             queue: Vec::new(),
@@ -192,7 +266,21 @@ impl SimTransport {
         }
     }
 
-    fn device_info() -> DeviceInfo {
+    fn device_info(&self) -> DeviceInfo {
+        let mut d = Self::r100_device_info();
+        if self.model.is_r50() {
+            // as libgphoto2 issue #1019 shows the R50's summary
+            d.manufacturer = "Canon.Inc".into();
+            d.model = "Canon EOS R50 (simulated)".into();
+            d.device_version = "3-1.2.0".into();
+            d.serial_number = "SIM0000R50".into();
+            d.capture_formats = vec![0x3801, 0xB108, FORMAT_HEIF, 0xB982];
+            d.image_formats = d.capture_formats.clone();
+        }
+        d
+    }
+
+    fn r100_device_info() -> DeviceInfo {
         DeviceInfo {
             standard_version: 100,
             vendor_extension_id: VENDOR_CANON,
@@ -237,13 +325,69 @@ impl SimTransport {
         codes.sort();
         for c in codes {
             let v = self.props[&c].clone();
-            self.queue.extend(build::prop_value(c, &v));
+            let ev = build::prop_value(c, &v);
+            // the R50 sends the live view / destination part of its list a poll later
+            if self.model.is_r50() && c >= code::CAPTURE_DESTINATION {
+                self.later.extend(ev);
+            } else {
+                self.queue.extend(ev);
+            }
         }
         for (c, vals) in self.allowed.clone() {
             self.queue.extend(build::allowed(c, &vals));
         }
+        let opts = self.quality_options();
+        let mut items = Vec::new();
+        for q in &opts {
+            items.extend(props::encode_quality(q));
+        }
+        self.queue.extend(build::allowed_raw(
+            code::IMAGE_FORMAT,
+            opts.len() as u32,
+            &items,
+        ));
+    }
+
+    fn quality_options(&self) -> Vec<Vec<QualityPart>> {
+        let q = |kind, size, compression| QualityPart {
+            kind,
+            size,
+            compression,
+        };
+        match self.model {
+            SimModel::R100 => self.r100_quality_options(),
+            // R50: L/M/S1/S2 fine+normal, RAW, C-RAW, and both RAWs with L Fine
+            SimModel::R50 => {
+                let mut v = Vec::new();
+                for size in [0, 1, 0xe, 0xf] {
+                    for comp in [3, 2] {
+                        v.push(vec![q(1, size, comp)]);
+                    }
+                }
+                v.push(vec![q(6, 0, 4)]);
+                v.push(vec![q(6, 0, 3)]);
+                v.push(vec![q(6, 0, 4), q(1, 0, 3)]);
+                v.push(vec![q(6, 0, 3), q(1, 0, 3)]);
+                v
+            }
+            // HDR PQ on: HEIF in place of every JPEG
+            SimModel::R50HdrPq => {
+                let mut v = Vec::new();
+                for size in [0, 1, 0xe, 0xf] {
+                    for comp in [3, 2] {
+                        v.push(vec![q(KIND_HEIF, size, comp)]);
+                    }
+                }
+                v.push(vec![q(6, 0, 4)]);
+                v.push(vec![q(6, 0, 4), q(KIND_HEIF, 0, 3)]);
+                v
+            }
+        }
+    }
+
+    fn r100_quality_options(&self) -> Vec<Vec<QualityPart>> {
         // image quality options: L/M/S1/S2 fine+normal, RAW, RAW+L
-        let opts: Vec<Vec<QualityPart>> = vec![
+        vec![
             vec![QualityPart {
                 kind: 1,
                 size: 0,
@@ -291,16 +435,7 @@ impl SimTransport {
                     compression: 3,
                 },
             ],
-        ];
-        let mut items = Vec::new();
-        for q in &opts {
-            items.extend(props::encode_quality(q));
-        }
-        self.queue.extend(build::allowed_raw(
-            code::IMAGE_FORMAT,
-            opts.len() as u32,
-            &items,
-        ));
+        ]
     }
 
     fn get_u32(&self, c: u16) -> u32 {
@@ -322,20 +457,38 @@ impl SimTransport {
                 .cloned()
                 .unwrap_or_default(),
         );
-        let jpeg = scene(w, h, t, 92, self.shots);
+        let heif = props::parse_quality(
+            &self
+                .props
+                .get(&code::IMAGE_FORMAT)
+                .cloned()
+                .unwrap_or_default(),
+        )
+        .is_some_and(|(q, _)| q.iter().any(|p| p.kind == KIND_HEIF));
+        let (jpeg, format, name) = if heif {
+            // not a real HEIF; only "not a JPEG" matters here
+            let mut d = b"\0\0\0\x18ftypheix".to_vec();
+            d.resize(200_000, 0x55);
+            (d, FORMAT_HEIF, format!("IMG_{:04}.HIF", self.shots))
+        } else {
+            (
+                scene(w, h, t, 92, self.shots),
+                0x3801,
+                format!("IMG_{:04}.JPG", self.shots),
+            )
+        };
         let h = self.next_handle;
         self.next_handle += 1;
-        let name = format!("IMG_{:04}.JPG", self.shots);
         if self.get_u32(code::CAPTURE_DESTINATION) == props::DEST_PC {
             self.in_ram.insert(h);
             self.queue
-                .extend(build::object_transfer(h, 0x3801, jpeg.len() as u32, &name));
+                .extend(build::object_transfer(h, format, jpeg.len() as u32, &name));
         } else {
             // ObjectAddedEx: handle, storage, ofc, ..., size at 0x1c, parent 0x20, name 0x28
             let mut b = vec![0u8; 0x20];
             b[0..4].copy_from_slice(&h.to_le_bytes());
             b[4..8].copy_from_slice(&0x0002_0001u32.to_le_bytes());
-            b[8..10].copy_from_slice(&0x3801u16.to_le_bytes());
+            b[8..10].copy_from_slice(&format.to_le_bytes());
             b[0x14..0x18].copy_from_slice(&(jpeg.len() as u32).to_le_bytes());
             b.extend_from_slice(name.as_bytes());
             b.push(0);
@@ -397,7 +550,7 @@ impl Transport for SimTransport {
             self.shoot();
         }
         match opcode {
-            op::GET_DEVICE_INFO => ok(Self::device_info().encode()),
+            op::GET_DEVICE_INFO => ok(self.device_info().encode()),
             op::OPEN_SESSION
             | op::CLOSE_SESSION
             | op::EOS_SET_REMOTE_MODE
@@ -417,6 +570,8 @@ impl Transport for SimTransport {
             }
             op::EOS_GET_EVENT => {
                 let mut d = std::mem::take(&mut self.queue);
+                // a batch held back comes with the next poll
+                self.queue = std::mem::take(&mut self.later);
                 d.extend(build::end());
                 ok(d)
             }

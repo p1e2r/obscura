@@ -1,6 +1,6 @@
 //! # obscura
 //!
-//! Open-source control for Canon EOS cameras — first target the EOS R100 —
+//! Open-source control for Canon EOS cameras — built for the EOS R100 and R50 —
 //! over USB or Wi-Fi, without the vendor SDK.
 //!
 //! ```no_run

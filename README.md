@@ -1,13 +1,13 @@
 # Obscura
 
-![digiCamControl compatible](https://img.shields.io/badge/digiCamControl-compatible-ff7a3d) ![Canon EOS R100](https://img.shields.io/badge/Canon-EOS%20R100-cc0000) ![License: MIT](https://img.shields.io/badge/license-MIT-blue)
+![digiCamControl compatible](https://img.shields.io/badge/digiCamControl-compatible-ff7a3d) ![Canon EOS R100 | R50](https://img.shields.io/badge/Canon-EOS%20R100%20%7C%20R50-cc0000) ![License: MIT](https://img.shields.io/badge/license-MIT-blue)
 
-Open-source camera control for Canon EOS cameras — built for the **EOS R100** — over **USB or Wi-Fi**, without Canon's EDSDK.
+Open-source camera control for Canon EOS cameras — built for the **EOS R100** and **EOS R50** — over **USB or Wi-Fi**, without Canon's EDSDK.
 
 **digiCamControl compatible:** Obscura serves digiCamControl's web server API on the same port (5513), so photobooths and other apps built for digiCamControl work with it unchanged — just quit digiCamControl and start Obscura. Unlike digiCamControl, it runs on Windows, macOS and Linux.
 
 - **Real shutter**: presses the camera's shutter button (half-press autofocus, then full press), not a live-view grab.
-- **Full resolution**: photos go straight from the camera's memory to the computer as full-size JPEGs (6000×4000 on the R100). On connect it switches to the largest Fine JPEG automatically.
+- **Full resolution**: photos go straight from the camera's memory to the computer as JPEGs: S1 (2976×1984) by default for the booth, or full size (6000×4000 on the R100 and R50).
 - **Every setting**: ISO, shutter, aperture, exposure compensation, white balance, color temperature, picture style, image quality, focus mode, AF method, drive, metering, Auto Lighting Optimizer, color space, aspect ratio and more — plus any other property the camera reports, by number.
 - **Live view**: ~30 fps MJPEG stream or single JPEGs.
 - **digiCamControl-compatible API** on port 5513, so apps written for digiCamControl (like the photobooth) work without changes.
@@ -16,11 +16,23 @@ Open-source camera control for Canon EOS cameras — built for the **EOS R100** 
 
 MIT licensed.
 
+## Supported cameras
+
+| Camera | USB id | Status |
+|---|---|---|
+| Canon EOS R100 | 04A9:3312 | tested on the real camera |
+| Canon EOS R50 | 04A9:330D | profile from Canon's specs and libgphoto2's camera data; tested in the simulator only |
+| other Canon EOS R bodies | | generic profile (same protocol), not tested |
+
+Details, sources and what is assumed per body: [docs/models.md](docs/models.md). On the R50 turn
+**HDR PQ shooting off** (with it on the camera makes HEIF instead of JPEG). On any body, turn the
+camera's Wi-Fi/Bluetooth connection off when using USB.
+
 ## Pieces
 
 | | |
 |---|---|
-| `crates/obscura` | The library (Rust). PTP over USB, PTP/IP over Wi-Fi, Windows camera driver transport, Canon EOS protocol, simulated R100. |
+| `crates/obscura` | The library (Rust). PTP over USB, PTP/IP over Wi-Fi, Windows camera driver transport, Canon EOS protocol, camera profiles, simulated R100/R50. |
 | `crates/obscurad` | The service app: HTTP API + status window. |
 
 ## Running it
@@ -31,6 +43,7 @@ Download `obscurad` for your system from Releases (or `cargo build --release -p 
 obscurad                 window + API
 obscurad --headless      API only, no window (background service)
 obscurad --sim           simulated camera, for testing without hardware
+obscurad --sim --sim-model r50   simulated R50 (also r50-hdr: an R50 with HDR PQ on)
 obscurad --wifi 192.168.1.50
 obscurad --list          list cameras
 obscurad --shoot a.jpg   take one photo and exit
@@ -156,7 +169,7 @@ cam.close()?;
 
 ## Status
 
-The protocol code is tested end-to-end against the built-in simulated R100 over every transport path (USB framing is shared with PTP, Wi-Fi framing has its own test with a fake camera). It has not yet been run against every R100 firmware; if something misbehaves, run with `-v` and open an issue with the log.
+The protocol code is tested end-to-end against the built-in simulated R100 and R50 (side by side: connect, photo size, live view, capture to computer and card, events, the R50's HDR PQ mode) over every transport path (USB framing is shared with PTP, Wi-Fi framing has its own test with a fake camera). Only the R100 has been run on real hardware; the R50 profile is simulated. If something misbehaves, run with `-v` and open an issue with the log (the log names the camera profile used).
 
 ## Credits
 

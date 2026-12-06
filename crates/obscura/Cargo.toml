@@ -1,6 +1,6 @@
 [package]
 name = "obscura"
-description = "Open-source camera control for Canon EOS cameras (EOS R100 first) over USB and Wi-Fi - a free alternative to the vendor SDK"
+description = "Open-source camera control for Canon EOS cameras (EOS R100 and R50) over USB and Wi-Fi - a free alternative to the vendor SDK"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

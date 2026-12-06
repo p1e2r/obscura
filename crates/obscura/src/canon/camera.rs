@@ -5,6 +5,7 @@ use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use crate::canon::events::{self, Event};
+use crate::canon::models::{self, Model};
 use crate::canon::props::{self, code, PropDef, Quality, WireType};
 use crate::error::{Error, Result};
 use crate::ptp::{self, op, rc, DeviceInfo, Response};
@@ -113,6 +114,8 @@ struct PendingObject {
 pub struct Camera {
     t: Box<dyn Transport>,
     info: DeviceInfo,
+    /// What is known about this body (generic for bodies without a profile).
+    profile: &'static Model,
     props: HashMap<u16, PropState>,
     pending: VecDeque<PendingObject>,
     opts: Options,
@@ -153,13 +156,23 @@ impl Camera {
         Camera::open(Box::new(t), opts)
     }
 
-    /// The built-in simulated R100, for developing without hardware.
+    /// The built-in simulated camera (an R100 unless [`crate::transport::sim::set_default_model`]
+    /// says otherwise), for developing without hardware.
     #[cfg(feature = "sim")]
     pub fn open_sim(opts: Options) -> Result<Camera> {
+        Camera::open_sim_model(crate::transport::sim::default_model(), opts)
+    }
+
+    /// The simulated camera pretending to be this body.
+    #[cfg(feature = "sim")]
+    pub fn open_sim_model(model: crate::transport::sim::SimModel, opts: Options) -> Result<Camera> {
         if crate::transport::sim::fault::get() == crate::transport::sim::fault::Fault::Unplugged {
             return Err(Error::NotFound("simulated camera unplugged".into()));
         }
-        Camera::open(Box::new(crate::transport::sim::SimTransport::new()), opts)
+        Camera::open(
+            Box::new(crate::transport::sim::SimTransport::with_model(model)),
+            opts,
+        )
     }
 
     pub fn open(mut t: Box<dyn Transport>, opts: Options) -> Result<Camera> {
@@ -196,9 +209,23 @@ impl Camera {
                 info.model
             )));
         }
-        if !info.model.contains("R100") {
+        let profile = models::identify(&info.model);
+        if !profile.is_generic() {
+            log::info!(
+                "{} profile ({:?}){}{}",
+                profile.name,
+                profile.confidence,
+                if profile.notes.is_empty() { "" } else { "; " },
+                profile.notes
+            );
+        } else if models::is_eos_r(&info.model) {
             log::warn!(
-                "{} has not been tested with obscura; it will probably work like the R100",
+                "{}: no profile for this EOS R body yet; using the generic EOS R profile (only the R100 and R50 are known)",
+                info.model
+            );
+        } else {
+            log::warn!(
+                "{} has not been tested with obscura; using the generic Canon EOS profile",
                 info.model
             );
         }
@@ -218,6 +245,7 @@ impl Camera {
         let mut cam = Camera {
             t,
             info,
+            profile,
             props: HashMap::new(),
             pending: VecDeque::new(),
             opts,
@@ -250,8 +278,9 @@ impl Camera {
                 let _ = self.raw(op::EOS_REQUEST_DEVICE_PROP_VALUE, &[c as u32]);
             }
         }
-        // Newer bodies send the property list in several batches.
-        for _ in 0..10 {
+        // Newer bodies send the property list in several batches (up to ~2 s; a body that has
+        // sent both already, like the R100, goes on at once).
+        for _ in 0..40 {
             self.poll_events()?;
             if self.props.contains_key(&code::EVF_OUTPUT_DEVICE)
                 && self.props.contains_key(&code::CAPTURE_DESTINATION)
@@ -260,7 +289,15 @@ impl Camera {
             }
             std::thread::sleep(Duration::from_millis(50));
         }
-        self.apply_destination()?;
+        // A body that won't take "save to computer" right now (card/menu state, an R50 that
+        // refuses the write) still connects: live view and settings work, and a shot that goes to
+        // the card is fetched from there.
+        if let Err(e) = self.apply_destination() {
+            if e.is_fatal() {
+                return Err(e);
+            }
+            log::warn!("could not set where photos are saved: {e}");
+        }
         if let Err(e) = self.apply_photo_size() {
             log::warn!("could not set the image quality: {e}");
         }
@@ -323,7 +360,23 @@ impl Camera {
         let current = props::parse_quality(&p.raw)
             .map(|q| q.0)
             .unwrap_or_default();
-        let Some(want) = props::pick_quality(&p.qualities, &current, self.opts.photo_size) else {
+        if !p.qualities.is_empty() && !p.qualities.iter().any(|q| q.len() == 1 && q[0].kind == 1) {
+            log::warn!(
+                "the camera offers no JPEG-only image quality{}; photos may not be JPEGs",
+                if self.profile.heif {
+                    " (is HDR PQ shooting on? turn it off in the camera's menu)"
+                } else {
+                    ""
+                }
+            );
+        }
+        let order = self.profile.small_order();
+        let Some(want) = props::pick_quality_for(
+            &p.qualities,
+            &current,
+            self.opts.photo_size,
+            order.as_deref(),
+        ) else {
             return Ok(());
         };
         log::info!(
@@ -445,8 +498,17 @@ impl Camera {
     pub fn info(&self) -> &DeviceInfo {
         &self.info
     }
+    /// The camera's model name ("Canon EOS R50"), as the camera itself reports it.
     pub fn model(&self) -> &str {
-        &self.info.model
+        if self.info.model.trim().is_empty() {
+            self.profile.name
+        } else {
+            &self.info.model
+        }
+    }
+    /// What is known about this body.
+    pub fn profile(&self) -> &'static Model {
+        self.profile
     }
     pub fn link(&self) -> LinkKind {
         self.t.kind()
@@ -744,7 +806,7 @@ impl Camera {
         }
 
         let mut jpeg: Option<(PendingObject, Vec<u8>)> = None;
-        let mut raw: Option<Vec<u8>> = None;
+        let mut raw: Option<(PendingObject, Vec<u8>)> = None;
         let mut objs = objs.into_iter();
         while let Some(o) = objs.next() {
             let data = match self.download(&o) {
@@ -761,27 +823,17 @@ impl Camera {
             if o.format == FORMAT_JPEG || data.starts_with(&[0xFF, 0xD8]) {
                 jpeg = Some((o, data));
             } else if raw.is_none() {
-                raw = Some(data);
+                raw = Some((o, data));
             }
         }
-        let (o, data) = match (jpeg, raw.take()) {
+        let mut raw_data = None;
+        let (o, data) = match (jpeg, raw) {
             (Some(j), r) => {
-                raw = r;
+                raw_data = r.map(|r| r.1);
                 j
             }
-            (None, Some(r)) => {
-                // RAW only: hand the RAW back as the main file
-                (
-                    PendingObject {
-                        handle: 0,
-                        format: 0xB108,
-                        size: r.len() as u64,
-                        name: "capture.cr3".into(),
-                        in_ram: true,
-                    },
-                    r,
-                )
-            }
+            // RAW (or HEIF) only: hand it back as the main file
+            (None, Some(r)) => r,
             (None, None) => return Err(Error::Capture("empty download".into())),
         };
         let (width, height) = jpeg_size(&data).unwrap_or((0, 0));
@@ -791,7 +843,13 @@ impl Camera {
             format!(
                 "capture_{}.{}",
                 unix_time(),
-                if o.format == 0xB108 { "cr3" } else { "jpg" }
+                match o.format {
+                    FORMAT_JPEG => "jpg",
+                    // HEIF: format code as the R50 lists it (not confirmed on a real body)
+                    0xB10B => "hif",
+                    0xB108 => "cr3",
+                    _ => "bin",
+                }
             )
         });
         log::info!(
@@ -805,7 +863,7 @@ impl Camera {
             format: o.format,
             width,
             height,
-            raw,
+            raw: raw_data,
             took: started.elapsed(),
         })
     }
@@ -984,7 +1042,7 @@ impl Camera {
         self.set_raw(code::EVF_OUTPUT_DEVICE, 1)
     }
 
-    /// One live view JPEG (about 960x640 on the R100), or None while the camera warms up.
+    /// One live view JPEG (about 960x640 on the R100 and R50), or None while the camera warms up.
     pub fn live_view_frame(&mut self) -> Result<Option<Vec<u8>>> {
         self.start_live_view()?;
         if self.last_event_poll.elapsed() > Duration::from_millis(1000) {
@@ -1023,8 +1081,11 @@ impl Camera {
 
     /// Focus on a point of the live view (0..1 from top-left).
     pub fn touch_af(&mut self, x: f32, y: f32) -> Result<()> {
-        // coordinates are in sensor-ish units; 6000x4000 for the R100
-        let (w, h) = (6000.0, 4000.0);
+        // coordinates are in sensor-ish units: the L size (6000x4000 on the R100 and R50)
+        let (w, h) = self
+            .profile
+            .jpeg_pixels(0)
+            .map_or((6000.0, 4000.0), |(w, h)| (w as f32, h as f32));
         self.op(
             op::EOS_TOUCH_AF_POSITION,
             &[
