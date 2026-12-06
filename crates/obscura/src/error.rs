@@ -48,7 +48,10 @@ pub enum Error {
 fn wrong_driver_text(driver: &str) -> String {
     let d = match driver.to_ascii_lowercase().as_str() {
         "" => "an unknown driver".to_owned(),
-        "wudfrd" => "Windows' own camera driver, which did not list it".to_owned(),
+        // (WUDFRd / WUDFWpdMtp: the service names Windows gives its camera (MTP) driver)
+        w if w.starts_with("wudf") => {
+            "Windows' own camera driver, which did not list it".to_owned()
+        }
         "libusbk" | "libusb0" => format!("the {driver} driver (from Zadig)"),
         _ => format!("the '{driver}' driver"),
     };

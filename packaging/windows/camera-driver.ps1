@@ -80,7 +80,7 @@ function Prop($id, $key) {
 }
 function Driver-Kind($svc, $class) {
     if ($svc -eq 'WinUSB') { return 'winusb' }
-    if ($svc -eq 'WUDFRd' -or $class -in @('WPD', 'Image')) { return 'windows' }
+    if ($svc -like 'WUDF*' -or $class -in @('WPD', 'Image')) { return 'windows' }
     if (-not $svc) { return 'none' }
     return 'other'
 }
@@ -108,7 +108,7 @@ function Get-CanonDevices {
         $compat = @(Prop $dev.InstanceId 'DEVPKEY_Device_CompatibleIds') -join ' '
         $problem = Prop $dev.InstanceId 'DEVPKEY_Device_ProblemCode'
         $printer = ($d.Class -in @('Printer', 'PrintQueue')) -or ($svc -eq 'usbprint') -or ($compat -match 'Class_07')
-        $still = ($dev.Class -in @('WPD', 'Image')) -or ($svc -eq 'WUDFRd') -or ($svc -eq 'WinUSB') -or ($compat -match 'Class_06')
+        $still = ($dev.Class -in @('WPD', 'Image')) -or ($svc -like 'WUDF*') -or ($svc -eq 'WinUSB') -or ($compat -match 'Class_06')
         [pscustomobject]@{
             Pid = $pid_; Id = $dev.InstanceId; Device = $d.InstanceId; Name = $dev.FriendlyName; Service = $svc
             Class = $dev.Class; Status = [string]$dev.Status; Problem = $(if ($problem) { [int]$problem } else { 0 })
@@ -262,10 +262,11 @@ function Restore-WindowsDriver {
     $ours = @(Get-ChildItem (Join-Path $env:windir 'INF\oem*.inf') -ErrorAction SilentlyContinue |
         Where-Object {
             (Select-String -Path $_.FullName -Pattern 'Canon EOS camera \(Obscura\)' -Quiet) -or
-            ((Select-String -Path $_.FullName -Pattern 'Provider\s*=\s*"?libwdi' -Quiet) -and (Select-String -Path $_.FullName -Pattern "VID_$Canon" -Quiet))
+            ((Select-String -Path $_.FullName -Pattern 'libwdi|libusbK|libusb0|libusb-win32' -Quiet) -and (Select-String -Path $_.FullName -Pattern "VID_$Canon" -Quiet))
         })
     foreach ($c in @(Get-Cameras)) {
-        if ($c.Service -eq 'WinUSB') { Log "removing $($c.Id) from WinUSB"; pnputil /remove-device "$($c.Id)" 2>&1 | Out-Null }
+        # (also the other drivers Zadig can put on it: libusbK, libusb0)
+        if ($c.Service -in @('WinUSB', 'libusbK', 'libusb0')) { Log "removing $($c.Id) from $($c.Service)"; pnputil /remove-device "$($c.Id)" 2>&1 | Out-Null }
     }
     $fail = ''
     foreach ($inf in $ours) {
@@ -278,7 +279,7 @@ function Restore-WindowsDriver {
     $now = Wait-Driver 'windows' 10
     foreach ($c in $now) { Log "now: $($c.Name) ($($c.Id)) uses $($c.Service)" }
     if (-not $now.Count) { return @{ Reason = 'no-camera'; Message = $fail } }
-    if (@($now | Where-Object { $_.Driver -eq 'winusb' }).Count) { return @{ Reason = 'failed'; Message = $(if ($fail) { $fail } else { 'the camera is still on WinUSB' }) } }
+    if (@($now | Where-Object { $_.Driver -in @('winusb', 'other') }).Count) { return @{ Reason = 'failed'; Message = $(if ($fail) { $fail } else { 'the camera is still not on Windows'' driver' }) } }
     return @{ Reason = 'restored' }
 }
 
