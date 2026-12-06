@@ -969,7 +969,7 @@ pub fn jpeg_rank(q: &[QualityPart]) -> i32 {
         _ => 10,
     };
     let comp_score = if j.compression == 3 { 5 } else { 0 };
-    // JPEG only beats RAW+JPEG for a booth: smaller transfers, same JPEG.
+    // JPEG only beats RAW+JPEG for unattended use: smaller transfers, same JPEG.
     let raw_penalty = if q.iter().any(|p| p.kind == 6) { 3 } else { 0 };
     size_score + comp_score - raw_penalty
 }

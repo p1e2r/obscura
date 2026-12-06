@@ -1,7 +1,7 @@
 # Camera models
 
 Obscura talks Canon's EOS PTP dialect, which every EOS R body shares. What differs between bodies
-lives in `crates/obscura/src/canon/models.rs`: one profile per body the booths use, and a generic
+lives in `crates/obscura/src/canon/models.rs`: one profile per known body, and a generic
 profile for everything else.
 
 | Body | USB id | Profile | Tested |
@@ -26,13 +26,13 @@ Legend for the facts below: **[V]** verified from the cited source, **[H]** seen
 - Image types: RAW and C-RAW, JPEG with 2 compressions (Fine/Normal), HEIF 10-bit with 2
   compressions **[V]** (Canon UK spec sheet). HEIF is only offered with HDR PQ shooting on, and then
   instead of JPEG **[A]** (Canon manuals: HDR PQ records HEIF). Obscura never picks a non-JPEG
-  quality for the booth, logs "is HDR PQ shooting on?" when no JPEG is offered, and still connects.
+  quality by itself, logs "is HDR PQ shooting on?" when no JPEG is offered, and still connects.
   The HEIF image-type number in the quality property is not known **[A]**; it is shown as
   `(type N)`.
 - JPEG sizes (3:2): L 6000×4000, M 3984×2656, S1 2976×1984, S2 2400×1600 **[V]** (Canon UK spec
   sheet) — identical to the R100. Size codes in the quality property: L 0, M 1, S1 0xE, S2 0xF
   **[V]** (libgphoto2 `ptp-pack.c`, ImageFormat comment), same as the R100 **[A]**.
-- Booth "auto"/small = the smallest JPEG at least ~3000 px wide (threshold 2700 px): **S1 Fine**,
+- Default ("auto"/small) = the smallest JPEG at least ~3000 px wide (threshold 2700 px): **S1 Fine**,
   2976×1984 — the same as the R100.
 - One SD card slot (UHS-I), no dual recording **[V]** (spec sheet). "Save to computer" (capture
   destination 4) as on the R100 **[A]**; if the camera refuses it, Obscura now keeps the connection
@@ -53,9 +53,9 @@ Legend for the facts below: **[V]** verified from the cited source, **[H]** seen
 ## EOS R100
 
 - USB 04A9:3312 **[V]** (libgphoto2 list, issue #924), model `Canon EOS R100`, manufacturer
-  `Canon Inc.` **[V]**. Runs in the booths **[H]**.
+  `Canon Inc.` **[V]**. Used in production **[H]**.
 - JPEG L/M/S1/S2 = 6000×4000 / 3984×2656 / 2976×1984 / 2400×1600 **[H]**; no HEIF.
-- Booth "auto"/small = S1 Fine **[H]**.
+- Default ("auto"/small) = S1 Fine **[H]**.
 
 ## Unknown bodies
 
@@ -66,7 +66,7 @@ profile".
 
 ## TODO: other EOS R bodies
 
-Not done (booths only use the R100 and R50). USB ids already found in libgphoto2's camera list
+Not done (only the R100 and R50 are needed so far). USB ids already found in libgphoto2's camera list
 (`camlibs/ptp2/library.c`) **[V]**, for when profiles are added:
 
 | Body | USB id |

@@ -1,7 +1,7 @@
 //! Windows: moving the camera from Windows' own camera driver (WPD) to WinUSB, and back.
 //!
 //! WPD adds several driver round trips to every live view frame, which makes live view lag. WinUSB
-//! lets Obscura talk to the camera directly. The swap needs administrator rights, so the booth's
+//! lets Obscura talk to the camera directly. The swap needs administrator rights, so an app's
 //! installer sets up a scheduled task ("Obscura camera driver") that runs as SYSTEM, and any user
 //! may start it. This module only asks for it:
 //!
@@ -108,7 +108,7 @@ mod imp {
             if run_task("restore") {
                 log::warn!("asked Windows to give the camera back to its own camera driver");
             } else {
-                log::error!("could not ask Windows to give the camera back to its own driver (the \"{TASK}\" task is missing or refused): use the booth staff menu, Camera driver, \"Use Windows' camera driver again\", or run Booth Setup again");
+                log::error!("could not ask Windows to give the camera back to its own driver (the \"{TASK}\" task is missing or refused): run camera-driver.ps1 restore -Keep as administrator, or set the switch up again (camera-driver.ps1 setup)");
             }
         }
 
@@ -119,7 +119,7 @@ mod imp {
             let on_wpd = link.contains("(Windows driver)");
             if !installed() {
                 if on_wpd && want_winusb {
-                    log::info!("camera uses Windows' driver; run Booth Setup to switch it to the faster WinUSB driver");
+                    log::info!("camera uses Windows' driver; run camera-driver.ps1 setup as administrator to switch it to the faster WinUSB driver");
                 }
                 return;
             }
@@ -215,7 +215,7 @@ mod imp {
             if !installed() {
                 if !self.told_not_installed {
                     self.told_not_installed = true;
-                    log::error!("the camera can't be used ({err}), and the camera driver switch is not set up on this PC, so Obscura can't put it back on Windows' driver by itself: use the booth staff menu, Camera driver, \"Use Windows' camera driver again\" (or run Booth Setup again)");
+                    log::error!("the camera can't be used ({err}), and the camera driver switch is not set up on this PC, so Obscura can't put it back on Windows' driver by itself: run camera-driver.ps1 restore -Keep as administrator (or camera-driver.ps1 setup)");
                 }
                 return;
             }

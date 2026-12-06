@@ -2,8 +2,8 @@
 //!
 //! Two dialects on one port:
 //! * digiCamControl's web server API (`/?CMD=Capture`, `/?slc=get&param1=…`,
-//!   `/liveview.jpg`, `/image/<name>`), so apps written for digiCamControl —
-//!   like the photobooth — work without changes.
+//!   `/liveview.jpg`, `/image/<name>`), so apps written for digiCamControl
+//!   work without changes.
 //! * A native JSON API under `/api/`.
 
 use std::io::{Cursor, Read};
@@ -47,9 +47,9 @@ fn handle(req: Request, shared_arc: Arc<Shared>) {
     let path = path.trim_end_matches('/').to_owned();
     let method = req.method().clone();
 
-    // Only this PC's own pages may use the camera: a web page opened on the booth PC must not be able
-    // to take pictures or read photos. Browsers send Origin on cross-site requests; the booth app is
-    // app://booth (or a localhost page). A Host that is a name other than localhost is a DNS-rebinding
+    // Only this PC's own pages may use the camera: a web page opened in a browser on this PC must not
+    // be able to take pictures or read photos. Browsers send Origin on cross-site requests; allowed
+    // are localhost pages and the origins in the config's `allowed_origins`. A Host that is a name other than localhost is a DNS-rebinding
     // trick (an IP address is fine, for Obscura on the LAN).
     let header = |k: &'static str| -> Option<String> {
         req.headers()
@@ -66,7 +66,7 @@ fn handle(req: Request, shared_arc: Arc<Shared>) {
     // A web page can also reach the camera without fetch: an <img> or a link (no Origin header).
     // Browsers mark those (Sec-Fetch-Mode no-cors / navigate, Sec-Fetch-Site cross-site): they may only
     // see the live view and this status page, never take a photo, change a setting or read photos.
-    // The booth app uses fetch (cors, its own Origin above); programs (no Sec-Fetch headers) are fine.
+    // Apps use fetch (cors, their own Origin above); programs (no Sec-Fetch headers) are fine.
     let site = header("Sec-Fetch-Site").unwrap_or_default();
     let mode = header("Sec-Fetch-Mode").unwrap_or_default();
     if !site.is_empty() && site != "same-origin" && site != "none" && mode != "cors" {
@@ -172,7 +172,7 @@ fn handle(req: Request, shared_arc: Arc<Shared>) {
             }
             json_resp(200, &out)
         }
-        // ?timeout=<seconds>: how long the app waits (default 30 s, like the booth). A capture still
+        // ?timeout=<seconds>: how long the app waits (default 30 s). A capture still
         // waiting for the camera after that is dropped instead of shot later.
         (Method::Post, "/api/capture") => match shared.capture_blocking(Duration::from_secs(
             get("timeout").parse::<u64>().unwrap_or(30).clamp(5, 120),
@@ -449,8 +449,25 @@ fn cam_status(e: &str, other: u16) -> u16 {
     }
 }
 
+/// Page origins besides localhost allowed to use the API (the config's `allowed_origins`).
+static ALLOWED_ORIGINS: std::sync::RwLock<Option<Vec<String>>> = std::sync::RwLock::new(None);
+
+/// Set the extra allowed origins (lower case compared, exact match).
+pub fn set_allowed_origins(list: &[String]) {
+    *ALLOWED_ORIGINS.write().unwrap_or_else(|e| e.into_inner()) =
+        Some(list.iter().map(|o| o.trim().to_ascii_lowercase()).collect());
+}
+
 fn origin_ok(origin: &str) -> bool {
-    if origin == "app://booth" {
+    let list = ALLOWED_ORIGINS.read().unwrap_or_else(|e| e.into_inner());
+    match &*list {
+        Some(l) => origin_ok_with(origin, l),
+        None => origin_ok_with(origin, &crate::config::default_allowed_origins()),
+    }
+}
+
+fn origin_ok_with(origin: &str, allowed: &[String]) -> bool {
+    if allowed.iter().any(|o| o == origin) {
         return true;
     }
     let rest = origin
@@ -613,13 +630,14 @@ mod tests {
 
     #[test]
     fn origins() {
+        let allowed = vec!["app://client".to_owned()];
         for ok in [
-            "app://booth",
+            "app://client",
             "http://localhost:3000",
             "http://127.0.0.1",
             "https://[::1]:8443",
         ] {
-            assert!(origin_ok(ok), "{ok}");
+            assert!(origin_ok_with(ok, &allowed), "{ok}");
         }
         for bad in [
             "null",
@@ -627,9 +645,9 @@ mod tests {
             "http://localhost.evil.com",
             "http://127.0.0.1.nip.io",
             "file://",
-            "app://boothx",
+            "app://clientx",
         ] {
-            assert!(!origin_ok(bad), "{bad}");
+            assert!(!origin_ok_with(bad, &allowed), "{bad}");
         }
     }
 

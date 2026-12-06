@@ -26,7 +26,7 @@ pub struct Config {
     pub usb_serial: String,
     /// HTTP address. 127.0.0.1 keeps it private to this PC.
     pub bind: String,
-    /// 5513 is digiCamControl's port, so existing booth setups work unchanged.
+    /// 5513 is digiCamControl's port, so existing digiCamControl setups work unchanged.
     pub port: u16,
     /// Where captured photos are saved.
     pub photos_dir: PathBuf,
@@ -34,10 +34,18 @@ pub struct Config {
     pub keep_days: u32,
     /// Live view frames per second (upper limit).
     pub live_view_fps: u32,
-    /// Windows: "winusb" = move the camera to the faster WinUSB driver when the booth's installer
-    /// set that up; "windows" = keep Windows' own camera driver.
+    /// Windows: "winusb" = move the camera to the faster WinUSB driver when an installer
+    /// set that up (camera-driver.ps1 setup); "windows" = keep Windows' own camera driver.
     pub usb_driver: String,
+    /// Page origins, besides localhost pages, that may use the HTTP API (e.g. a desktop app's own
+    /// scheme). Exact, lower case.
+    pub allowed_origins: Vec<String>,
     pub camera: Options,
+}
+
+/// The allowed origins a new or older config gets.
+pub fn default_allowed_origins() -> Vec<String> {
+    vec!["app://booth".into()]
 }
 
 impl Default for Config {
@@ -55,6 +63,7 @@ impl Default for Config {
             keep_days: 14,
             live_view_fps: 30,
             usb_driver: "winusb".into(),
+            allowed_origins: default_allowed_origins(),
             camera: Options::default(),
         }
     }

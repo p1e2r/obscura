@@ -1,5 +1,5 @@
 //! A simulated Canon EOS body (R100 by default, or R50) that speaks the same Canon PTP dialect as
-//! the real camera, so the whole stack (library, daemon, booth) can be tested without hardware.
+//! the real camera, so the whole stack (library, service, apps) can be tested without hardware.
 //! Live view is an animated test scene; captures are real JPEGs.
 
 use std::collections::HashMap;
@@ -710,7 +710,7 @@ fn scene(w: u16, h: u16, t: f32, quality: u8, shots: u32) -> Vec<u8> {
                     (31.0 * s) as u8,
                 ];
             }
-            // corner marks, so cropping/rotation is visible in the booth
+            // corner marks, so cropping/rotation is visible in the app
             if (x < 40 || x + 40 > w as usize) && (y < 6 || y + 6 > h as usize)
                 || (y < 40 || y + 40 > h as usize) && (x < 6 || x + 6 > w as usize)
             {

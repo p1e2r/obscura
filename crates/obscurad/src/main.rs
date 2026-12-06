@@ -113,6 +113,7 @@ fn main() {
     );
     let shared = service::start(cfg.clone());
     service::watchdog(shared.clone(), has("--headless"));
+    http::set_allowed_origins(&cfg.allowed_origins);
     if let Err(e) = http::serve(shared.clone(), &cfg.bind, cfg.port) {
         log::error!(
             "cannot start the HTTP API: {e}. Is digiCamControl or another copy of Obscura running?"

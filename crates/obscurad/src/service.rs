@@ -13,7 +13,7 @@ use serde::Serialize;
 
 use crate::config::{Config, Connection};
 
-/// Why a photo could not be taken, with the HTTP status the booth gets for it.
+/// Why a photo could not be taken, with the HTTP status a client gets for it.
 #[derive(Debug, Clone)]
 pub struct CaptureError {
     /// 503 camera not connected / lost, 409 busy, 504 no answer in time, 502 the camera did not
@@ -53,7 +53,7 @@ pub struct CaptureReq {
     /// (no late surprise photo nobody gets).
     pub deadline: Instant,
     /// Set once the shutter is being pressed: the asker then waits for the photo even past the
-    /// deadline (the photo is taken either way, and a booth that gave up would shoot again).
+    /// deadline (the photo is taken either way, and a client that gave up would shoot again).
     pub started: Arc<AtomicBool>,
 }
 
@@ -84,7 +84,7 @@ pub enum Cmd {
     Autofocus(Sender<Result<(), String>>),
     Reconnect,
     Configure(Box<Config>),
-    /// Which JPEG the camera makes (the booth's "Canon photo size"); applied now and on every connect.
+    /// Which JPEG the camera makes (the `photo_size` option); applied now and on every connect.
     PhotoSize(obscura::PhotoSize, Sender<Result<String, String>>),
 }
 
@@ -264,7 +264,7 @@ impl Shared {
 
 /// Watches for a camera link that hangs inside one call (Windows' camera driver can, when the
 /// camera is pulled out mid-transfer): nothing but a restart frees it. `exit`: end the process so
-/// whoever runs it (the booth app) starts it again; otherwise only say so in the status.
+/// whoever runs it (the app that started it) starts it again; otherwise only say so in the status.
 pub fn watchdog(shared: Arc<Shared>, exit: bool) {
     let _ = std::thread::Builder::new()
         .name("watchdog".into())
@@ -1035,7 +1035,7 @@ mod tests {
         });
         assert_eq!(sh.status().state, State::Ready);
 
-        // the HTTP API on top: status codes the booth acts on, and other web pages kept out
+        // the HTTP API on top: status codes clients act on, and other web pages kept out
         let port = {
             let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             l.local_addr().unwrap().port()
@@ -1058,9 +1058,9 @@ mod tests {
             "GET /api/status HTTP/1.1\r\nHost: attacker.example:5513\r\nConnection: close\r\n\r\n",
         );
         assert!(r.starts_with("HTTP/1.1 403"), "{r}");
-        let r = ask("GET /api/liveview.jpg?after=99999999 HTTP/1.1\r\nHost: localhost\r\nOrigin: app://booth\r\nConnection: close\r\n\r\n");
+        let r = ask("GET /api/liveview.jpg?after=99999999 HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost:3000\r\nConnection: close\r\n\r\n");
         assert!(r.starts_with("HTTP/1.1 200"), "{r}");
-        let r = ask("POST /api/capture?timeout=15 HTTP/1.1\r\nHost: localhost\r\nOrigin: app://booth\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+        let r = ask("POST /api/capture?timeout=15 HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost:3000\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
         assert!(
             r.starts_with("HTTP/1.1 200") && r.contains("X-Photo-Name"),
             "{r}"
@@ -1070,7 +1070,7 @@ mod tests {
         assert_eq!(sh.status().quality, "S1 Fine JPEG");
         assert!(r.contains("X-Photo-Width: 2976"), "{r}");
         let put = |v: &str| {
-            ask(&format!("PUT /api/options HTTP/1.1\r\nHost: localhost\r\nOrigin: app://booth\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{v}", v.len()))
+            ask(&format!("PUT /api/options HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost:3000\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{v}", v.len()))
         };
         let r = put(r#"{"photo_size":"nonsense"}"#);
         assert!(r.starts_with("HTTP/1.1 400"), "{r}");
@@ -1079,11 +1079,11 @@ mod tests {
             r.starts_with("HTTP/1.1 200") && r.contains("L Fine JPEG"),
             "{r}"
         );
-        let r = ask("POST /api/capture?timeout=15 HTTP/1.1\r\nHost: localhost\r\nOrigin: app://booth\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+        let r = ask("POST /api/capture?timeout=15 HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost:3000\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
         assert!(r.contains("X-Photo-Width: 6000"), "{r}");
         fault::set(Fault::Unplugged);
         wait_for("searching", 10, || sh.status().state == State::Searching);
-        let r = ask("POST /api/capture?timeout=15 HTTP/1.1\r\nHost: localhost\r\nOrigin: app://booth\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+        let r = ask("POST /api/capture?timeout=15 HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost:3000\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
         assert!(r.starts_with("HTTP/1.1 503"), "{r}");
         fault::set(Fault::None);
         wait_for("ready again", 20, || sh.status().state == State::Ready);

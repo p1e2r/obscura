@@ -1,4 +1,4 @@
-//! The booths' two bodies side by side in the simulator: EOS R100 and EOS R50 must behave the same
+//! The two profiled bodies side by side in the simulator: EOS R100 and EOS R50 must behave the same
 //! (connect, photo size, live view, capture to computer and card, events), plus the R50's HDR PQ
 //! quirk.
 
@@ -39,7 +39,7 @@ fn connect_live_view_capture() {
     let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     for (m, name) in BODIES {
         let mut cam = open(m, Options::default());
-        // the booth's default ("auto"): S1 Fine, ~3000 px, one file; photos to the computer
+        // the default ("auto"): S1 Fine, ~3000 px, one file; photos to the computer
         assert_eq!(cam.get("quality").unwrap().value, "S1 Fine JPEG", "{name}");
         assert_eq!(
             cam.get("capturetarget").unwrap().value,
@@ -117,7 +117,7 @@ fn card_and_events() {
         cam.close().unwrap();
 
         // to the computer: photos from the camera's own shutter button are let go of, and the
-        // next booth shot is still ours
+        // next requested shot is still ours
         let mut cam = open(m, Options::default());
         for _ in 0..6 {
             fault::press_shutter_button();

@@ -7,12 +7,12 @@ fn full_session() {
     let mut cam = Camera::open_sim(Options::default()).unwrap();
     assert!(cam.model().contains("R100"));
 
-    // the booth's default photo size was picked automatically: S1, one file
+    // the default photo size was picked automatically: S1, one file
     assert_eq!(cam.get("quality").unwrap().value, "S1 Fine JPEG");
     // photos go to the computer
     assert_eq!(cam.get("capturetarget").unwrap().value, "Computer");
 
-    // settings by the names the photobooth / digiCamControl use
+    // settings by the names digiCamControl clients use
     assert_eq!(cam.set("camera.isonumber", "800").unwrap().value, "800");
     assert_eq!(cam.set("shutter", "1/200").unwrap().value, "1/200");
     assert_eq!(cam.set("aperture", "f/8").unwrap().value, "8.0");

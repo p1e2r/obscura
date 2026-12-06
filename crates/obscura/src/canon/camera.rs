@@ -35,7 +35,7 @@ pub use crate::canon::props::PhotoSize;
 #[serde(default)]
 pub struct Options {
     pub save_to: SaveTo,
-    /// If autofocus fails, still take the picture (good for unattended booths).
+    /// If autofocus fails, still take the picture (good for unattended use).
     pub shoot_on_af_fail: bool,
     /// On connect, set the image quality to the JPEG size in `photo_size`. Off: the camera's own
     /// setting is never changed (same as `photo_size: camera`).
@@ -786,7 +786,7 @@ impl Camera {
         };
 
         // RAW+JPEG gives two files; collect the second one too. A one-file quality (JPEG only, the
-        // booth's) doesn't wait for a second file that never comes: that cost 400 ms on every photo.
+        // default) doesn't wait for a second file that never comes: that cost 400 ms on every photo.
         // Quality not known: wait as before.
         let files = self
             .props

@@ -1,6 +1,6 @@
 //! Which Canon body is on the other end, and what differs between bodies.
 //!
-//! Profiles exist for the bodies the photobooths use (EOS R100 and EOS R50). Any other Canon "EOS R…"
+//! Profiles exist for the EOS R100 and EOS R50. Any other Canon "EOS R…"
 //! body gets the generic profile: the same Canon EOS PTP dialect, with nothing model-specific
 //! assumed. Sources and the confidence of every fact are in `docs/models.md`.
 
@@ -45,7 +45,7 @@ pub struct Model {
     pub notes: &'static str,
 }
 
-/// Width the booth's "auto"/small photo size aims for: the smallest JPEG at least this wide.
+/// Width the default ("auto"/small) photo size aims for: the smallest JPEG at least this wide.
 /// (~3000 px, with some slack so a 2976 px S1 counts.)
 pub const SMALL_MIN_WIDTH: u32 = 2700;
 
@@ -167,7 +167,7 @@ pub fn is_eos_r(model: &str) -> bool {
 }
 
 impl Model {
-    /// JPEG size codes to try for the booth's small photo, best first: the smallest JPEG at least
+    /// JPEG size codes to try for the small photo size, best first: the smallest JPEG at least
     /// [`SMALL_MIN_WIDTH`] wide, then larger ones. None when the sizes are not known.
     pub fn small_order(&self) -> Option<Vec<u32>> {
         if self.jpeg_sizes.is_empty() {

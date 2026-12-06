@@ -7,7 +7,7 @@ use obscura::{Camera, Error, Options};
 #[test]
 fn trouble() {
     // photos taken with the camera's own button pile up in its memory: they are let go, so the
-    // booth's next shots still work (the R100 stops shooting once that memory is full)
+    // next shots still work (the R100 stops shooting once that memory is full)
     let mut cam = Camera::open_sim(Options::default()).unwrap();
     for _ in 0..6 {
         fault::press_shutter_button();

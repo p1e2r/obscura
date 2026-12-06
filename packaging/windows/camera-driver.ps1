@@ -4,7 +4,7 @@
 #   camera-driver.ps1 setup    (as administrator, from an installer) copy this script and the driver
 #                              tool to %ProgramData%\ObscuraDriver, register the "Obscura camera driver"
 #                              task (runs as SYSTEM, any user may start it), then switch the camera now
-#   camera-driver.ps1 install  (as administrator, asked for by hand, e.g. the booth's staff menu) the same
+#   camera-driver.ps1 install  (as administrator, asked for by hand, e.g. from an app's settings) the same
 #                              as setup, but also when WinUSB was given up on before, and it reports
 #                              exactly what happened in last-result.json
 #   camera-driver.ps1 winusb   switch every plugged-in Canon camera to WinUSB
@@ -348,7 +348,7 @@ function Install-Task {
     }
     if (Test-Task) {
         Log "task '$Task' registered (script version $Version)"
-        # only now: Booth Setup sets this up again until it worked
+        # only now: the installer sets this up again until it worked
         Set-Content -Path (Join-Path $Base 'version.txt') -Value $Version -Encoding ASCII
         return @{ Ok = $true }
     }
@@ -397,7 +397,7 @@ if ($ReadOnly) {
 }
 
 Log "started (script version $Version, 64-bit: $([Environment]::Is64BitProcess), administrator: $(Is-Admin), user: $([Environment]::UserName))"
-# one switch at a time (the task at logon, Obscura, the booth's staff menu)
+# one switch at a time (the task at logon, Obscura, an app's settings)
 $mutex = $null
 try {
     $mutex = New-Object System.Threading.Mutex($false, 'Global\ObscuraCameraDriver')
@@ -425,7 +425,7 @@ switch ($Mode) {
     'restore' {
         if ($Keep) {
             # (not the "chosen in the Obscura settings" text: Obscura deletes that one when its settings want WinUSB)
-            Set-Content -Path $KeepFile -Value "chosen by hand (booth staff menu) on $(Get-Date -Format 'yyyy-MM-dd HH:mm')" -Encoding ASCII
+            Set-Content -Path $KeepFile -Value "chosen by hand on $(Get-Date -Format 'yyyy-MM-dd HH:mm')" -Encoding ASCII
             Log 'keeping Windows'' driver from now on (until WinUSB is allowed again)'
         }
         $s = Restore-WindowsDriver

@@ -4,13 +4,13 @@
 
 Open-source camera control for Canon EOS cameras — built for the **EOS R100** and **EOS R50** — over **USB or Wi-Fi**, without Canon's EDSDK.
 
-**digiCamControl compatible:** Obscura serves digiCamControl's web server API on the same port (5513), so photobooths and other apps built for digiCamControl work with it unchanged — just quit digiCamControl and start Obscura. Unlike digiCamControl, it runs on Windows, macOS and Linux.
+**digiCamControl compatible:** Obscura serves digiCamControl's web server API on the same port (5513), so apps built for digiCamControl work with it unchanged — just quit digiCamControl and start Obscura. Unlike digiCamControl, it runs on Windows, macOS and Linux.
 
 - **Real shutter**: presses the camera's shutter button (half-press autofocus, then full press), not a live-view grab.
-- **Full resolution**: photos go straight from the camera's memory to the computer as JPEGs: S1 (2976×1984) by default for the booth, or full size (6000×4000 on the R100 and R50).
+- **Full resolution**: photos go straight from the camera's memory to the computer as JPEGs: S1 (2976×1984) by default, or full size (6000×4000 on the R100 and R50).
 - **Every setting**: ISO, shutter, aperture, exposure compensation, white balance, color temperature, picture style, image quality, focus mode, AF method, drive, metering, Auto Lighting Optimizer, color space, aspect ratio and more — plus any other property the camera reports, by number.
 - **Live view**: ~30 fps MJPEG stream or single JPEGs.
-- **digiCamControl-compatible API** on port 5513, so apps written for digiCamControl (like the photobooth) work without changes.
+- **digiCamControl-compatible API** on port 5513, so apps written for digiCamControl work without changes.
 - **Status window** showing whether the service and camera are working, with live view, a test-shot button, all settings and a log.
 - No drivers to install on Windows: it talks through the camera driver Windows already uses.
 
@@ -61,7 +61,7 @@ macOS starts its own camera daemon when a camera is plugged in; Obscura stops it
 Install `packaging/60-obscura-canon.rules` to `/etc/udev/rules.d/` so you don't need root. Obscura takes the camera over from gvfs/gphoto automatically.
 
 ### Wi-Fi (experimental)
-On the R100: **Wireless features → Wi-Fi/Bluetooth connection → Remote control (EOS Utility)**, join the same network as the computer, and note the camera's IP address. Put the IP in the window (Connection → Wi-Fi) or run `obscurad --wifi <ip>`. The first time, confirm the pairing on the camera. USB is faster and more reliable for a booth.
+On the R100: **Wireless features → Wi-Fi/Bluetooth connection → Remote control (EOS Utility)**, join the same network as the computer, and note the camera's IP address. Put the IP in the window (Connection → Wi-Fi) or run `obscurad --wifi <ip>`. The first time, confirm the pairing on the camera. USB is faster and more reliable for unattended use.
 
 ## Faster live view on Windows (WinUSB)
 
@@ -71,7 +71,7 @@ With the WinUSB driver Obscura talks to the camera directly.
 
 `packaging/windows/camera-driver.ps1` does the swap and sets it up to keep working:
 
-- `camera-driver.ps1 setup`, run once as administrator (the photobooth's Booth Setup does this on install
+- `camera-driver.ps1 setup`, run once as administrator (an app's installer can do this on install
   and update): copies itself and `wdi-simple.exe` to `%ProgramData%\ObscuraDriver`, registers the
   **Obscura camera driver** scheduled task (runs as SYSTEM, any user may start it) and switches a
   plugged-in camera.
@@ -80,7 +80,7 @@ With the WinUSB driver Obscura talks to the camera directly.
 - If Obscura can't open the camera on WinUSB for a minute and a half, it asks the task to give the
   camera back to Windows' driver and stops asking for WinUSB on that PC
   (`%ProgramData%\ObscuraDriver\request\keep-windows-driver.txt`; delete it to try again).
-- `camera-driver.ps1 install` (as administrator, by hand, e.g. from the photobooth's staff menu) does
+- `camera-driver.ps1 install` (as administrator, by hand, e.g. from an app's settings) does
   what Zadig does for the camera and also sets the task up again; it reports the outcome in
   `%ProgramData%\ObscuraDriver\last-result.json` (with `-RunId`).
 - `camera-driver.ps1 restore -Keep` (as administrator) gives the camera back to Windows' driver by hand
@@ -93,19 +93,19 @@ After the swap, Windows Photos, EOS Utility and EOS Webcam Utility no longer see
 `build-wdi-simple.sh` and `libwdi-no-coinstallers.patch` (Windows' built-in WinUSB, no Windows 7 files).
 The status shows `live_view_read_ms`: how long one live view frame takes to come off the camera link.
 
-## Photobooth
+## Apps built for digiCamControl
 
-The photobooth's "Canon via digiCamControl" mode works as-is:
+An app that drives a Canon camera through digiCamControl works as-is:
 
 1. Quit digiCamControl (both use port 5513).
-2. Start `obscurad` (add it to startup on the booth PC).
-3. In the booth/staff panel keep camera type **Canon via digiCamControl** and live view **digiCamControl (USB)**; `digiCamControlUrl` stays `http://localhost:5513`.
+2. Start `obscurad` (add it to startup on that PC).
+3. Leave the app pointed at digiCamControl, `http://localhost:5513`.
 
-Captures, the live view, the panel's ISO / shutter / aperture / white balance / EV controls and the camera report all go through Obscura. Photos are also saved in the photos folder (kept 14 days by default).
+Captures, the live view, ISO / shutter / aperture / white balance / EV and the camera's state all go through Obscura. Photos are also saved in the photos folder (kept 14 days by default).
 
 ## HTTP API
 
-Default address `http://127.0.0.1:5513` (set `bind` to `0.0.0.0` to allow other machines). CORS is open.
+Default address `http://127.0.0.1:5513` (set `bind` to `0.0.0.0` to allow other machines). CORS is open. Web pages may only use the camera from `localhost` or an origin listed in `allowed_origins` in `config.json`; other pages get 403.
 
 ### Native
 
@@ -128,7 +128,7 @@ Values are written the way the camera shows them (`"400"`, `"1/125"`, `"5.6"`, `
 
 Setting keys: `mode` (read-only, follows the mode dial), `iso`, `shutter`, `aperture`, `ev`, `metering`, `aeb`, `alo`, `quality`, `whitebalance`, `colortemp`, `wbshift_ab`, `wbshift_gm`, `picturestyle`, `colorspace`, `aspect`, `highisonr`, `focusmode`, `afmethod`, `drive`, `capturetarget`, `autopoweroff`, `review`, `owner`, `artist`, `copyright`, `evfoutput`, `evfmode`, plus read-only `battery`, `shotsleft`, `lens`, `serial`, `shuttercount`. Unknown properties appear as `0xd1xx`.
 
-Shutter, aperture and ISO can only be changed in modes that allow it — put the mode dial on **M** for a booth.
+Shutter, aperture and ISO can only be changed in modes that allow it — put the mode dial on **M** for unattended use.
 
 ### digiCamControl compatible
 

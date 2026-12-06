@@ -140,7 +140,7 @@ impl App {
         ctx.request_repaint_after(Duration::from_millis(30));
     }
 
-    /// Show a thumbnail of the newest photo, whoever triggered it (booth, API or this window).
+    /// Show a thumbnail of the newest photo, whoever triggered it (an app, the API or this window).
     fn watch_last_photo(&mut self) {
         let Some(c) = self.shared.last_photo.lock().unwrap().clone() else {
             return;
