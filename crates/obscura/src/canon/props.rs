@@ -969,6 +969,129 @@ pub fn jpeg_rank(q: &[QualityPart]) -> i32 {
     size_score + comp_score - raw_penalty
 }
 
+// ---------- photo size ----------
+
+/// Which JPEG the camera should make; set on every connect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PhotoSize {
+    /// S1 JPEG, one file (about 3000 px wide on the R100: 2976 x 1984). Plenty for prints, much
+    /// faster to transfer and decode. Bodies without S1 get the nearest size (S, M2, M, M1).
+    #[default]
+    Small,
+    /// The largest Fine JPEG (L Fine, 6000 x 4000 on the R100). A RAW+L Fine set on the camera is
+    /// kept.
+    Large,
+    /// Leave the camera's own setting alone.
+    Camera,
+}
+
+impl PhotoSize {
+    /// Read a size as apps say it: `small`/`s1`/`auto`, `large`/`full`/`l`, `camera`/`keep`, or a
+    /// long side in pixels (up to 3000 = small, more = large).
+    pub fn parse(s: &str) -> Option<PhotoSize> {
+        let s = s.trim().to_ascii_lowercase();
+        Some(match s.as_str() {
+            "" | "small" | "s1" | "auto" | "default" => PhotoSize::Small,
+            "large" | "full" | "l" | "best" | "max" => PhotoSize::Large,
+            "camera" | "keep" | "off" | "none" => PhotoSize::Camera,
+            n => match n.trim_end_matches("px").parse::<f64>() {
+                Ok(v) if v > 0.0 && v <= 3000.0 => PhotoSize::Small,
+                Ok(v) if v > 3000.0 => PhotoSize::Large,
+                _ => return None,
+            },
+        })
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PhotoSize::Small => "small",
+            PhotoSize::Large => "large",
+            PhotoSize::Camera => "camera",
+        }
+    }
+}
+
+impl serde::Serialize for PhotoSize {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for PhotoSize {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl serde::de::Visitor<'_> for V {
+            type Value = PhotoSize;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("small, large, camera or a long side in pixels")
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<PhotoSize, E> {
+                PhotoSize::parse(v).ok_or_else(|| E::custom(format!("unknown photo size {v:?}")))
+            }
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<PhotoSize, E> {
+                self.visit_str(&v.to_string())
+            }
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<PhotoSize, E> {
+                self.visit_str(&v.to_string())
+            }
+            fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<PhotoSize, E> {
+                self.visit_str(&v.to_string())
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
+/// The quality to switch to for `size`, or None if the current one is already right (or nothing
+/// fitting is offered).
+pub fn pick_quality(
+    offered: &[Quality],
+    current: &[QualityPart],
+    size: PhotoSize,
+) -> Option<Quality> {
+    let jpeg_only = |q: &Quality, size: u32, comp: u32| {
+        q.len() == 1 && q[0].kind == 1 && q[0].size == size && q[0].compression == comp
+    };
+    match size {
+        PhotoSize::Camera => None,
+        PhotoSize::Small => {
+            // S1 first; older bodies: S, M2, M, M1. Fine before Normal. One file only.
+            for sz in [0xe, 2, 6, 1, 5] {
+                for comp in [3, 2] {
+                    if let Some(q) = offered.iter().find(|q| jpeg_only(q, sz, comp)) {
+                        return (q.as_slice() != current).then(|| q.clone());
+                    }
+                }
+            }
+            pick_quality(offered, current, PhotoSize::Large)
+        }
+        PhotoSize::Large => {
+            let best = offered.iter().max_by_key(|q| jpeg_rank(q))?;
+            let bj = *best.iter().find(|p| p.kind == 1)?;
+            let same_jpeg = |q: &[QualityPart]| {
+                q.iter()
+                    .any(|p| p.kind == 1 && p.size == bj.size && p.compression == bj.compression)
+            };
+            // already the largest Fine JPEG (alone, or with a RAW the user set on the camera)
+            if same_jpeg(current) {
+                return None;
+            }
+            // RAW + a smaller JPEG: keep the RAW, make the JPEG the large one, if the camera offers it
+            if let Some(r) = current.iter().find(|p| p.kind == 6) {
+                if current.iter().any(|p| p.kind == 1) {
+                    if let Some(q) = offered
+                        .iter()
+                        .find(|q| q.len() == 2 && q.contains(r) && same_jpeg(q))
+                    {
+                        return Some(q.clone());
+                    }
+                }
+            }
+            (jpeg_rank(best) > jpeg_rank(current)).then(|| best.clone())
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -999,6 +1122,90 @@ mod tests {
         ];
         assert_eq!(quality_label(&rawj), "RAW + L Fine JPEG");
         assert!(jpeg_rank(&q) > jpeg_rank(&rawj));
+    }
+
+    fn j(size: u32, compression: u32) -> QualityPart {
+        QualityPart {
+            kind: 1,
+            size,
+            compression,
+        }
+    }
+    const RAW: QualityPart = QualityPart {
+        kind: 6,
+        size: 0,
+        compression: 4,
+    };
+
+    #[test]
+    fn photo_size_parse() {
+        assert_eq!(PhotoSize::parse("auto"), Some(PhotoSize::Small));
+        assert_eq!(PhotoSize::parse(""), Some(PhotoSize::Small));
+        assert_eq!(PhotoSize::parse("S1"), Some(PhotoSize::Small));
+        assert_eq!(PhotoSize::parse("2400"), Some(PhotoSize::Small));
+        assert_eq!(PhotoSize::parse("full"), Some(PhotoSize::Large));
+        assert_eq!(PhotoSize::parse("6000"), Some(PhotoSize::Large));
+        assert_eq!(PhotoSize::parse("camera"), Some(PhotoSize::Camera));
+        assert_eq!(PhotoSize::parse("huge"), None);
+    }
+
+    #[test]
+    fn pick() {
+        // the R100's list (as the simulator reports it)
+        let r100: Vec<Quality> = vec![
+            vec![j(0, 3)],
+            vec![j(0, 2)],
+            vec![j(1, 3)],
+            vec![j(1, 2)],
+            vec![j(0xe, 3)],
+            vec![j(0xf, 3)],
+            vec![RAW],
+            vec![RAW, j(0, 3)],
+        ];
+        use PhotoSize::*;
+        // small: S1 Fine, one file, whatever was set before
+        for cur in [
+            vec![j(0, 3)],
+            vec![RAW, j(0, 3)],
+            vec![RAW],
+            vec![j(1, 2)],
+            vec![],
+        ] {
+            assert_eq!(
+                pick_quality(&r100, &cur, Small),
+                Some(vec![j(0xe, 3)]),
+                "{cur:?}"
+            );
+        }
+        assert_eq!(pick_quality(&r100, &[j(0xe, 3)], Small), None);
+        // large: L Fine; a RAW + L Fine the user set on the camera stays
+        assert_eq!(
+            pick_quality(&r100, &[j(0xe, 3)], Large),
+            Some(vec![j(0, 3)])
+        );
+        assert_eq!(pick_quality(&r100, &[j(0, 2)], Large), Some(vec![j(0, 3)]));
+        assert_eq!(pick_quality(&r100, &[RAW], Large), Some(vec![j(0, 3)]));
+        assert_eq!(pick_quality(&r100, &[j(0, 3)], Large), None);
+        assert_eq!(pick_quality(&r100, &[RAW, j(0, 3)], Large), None);
+        assert_eq!(pick_quality(&r100, &[j(0, 3), RAW], Large), None);
+        // RAW + smaller JPEG: RAW kept, JPEG made large
+        assert_eq!(
+            pick_quality(&r100, &[RAW, j(1, 3)], Large),
+            Some(vec![RAW, j(0, 3)])
+        );
+        // camera: never touched
+        assert_eq!(pick_quality(&r100, &[RAW], Camera), None);
+        // a body without S1: S, then the next size up
+        let old: Vec<Quality> = vec![vec![j(0, 3)], vec![j(1, 3)], vec![j(2, 2)]];
+        assert_eq!(pick_quality(&old, &[j(0, 3)], Small), Some(vec![j(2, 2)]));
+        // nothing small offered: falls back to the large logic
+        let l_only: Vec<Quality> = vec![vec![j(0, 3)]];
+        assert_eq!(
+            pick_quality(&l_only, &[j(0, 2)], Small),
+            Some(vec![j(0, 3)])
+        );
+        // list not known: leave it
+        assert_eq!(pick_quality(&[], &[j(0, 3)], Small), None);
     }
 
     #[test]

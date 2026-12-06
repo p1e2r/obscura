@@ -26,14 +26,20 @@ pub enum SaveTo {
     Card,
 }
 
+pub use crate::canon::props::PhotoSize;
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct Options {
     pub save_to: SaveTo,
     /// If autofocus fails, still take the picture (good for unattended booths).
     pub shoot_on_af_fail: bool,
-    /// On connect, switch image quality to the largest Fine JPEG the camera offers.
+    /// On connect, set the image quality to the JPEG size in `photo_size`. Off: the camera's own
+    /// setting is never changed (same as `photo_size: camera`).
     pub best_quality: bool,
+    /// Which JPEG the camera makes (see [`PhotoSize`]). Default `small`: S1 (about 3000 px), plenty
+    /// for prints and much faster to transfer and decode than L.
+    pub photo_size: PhotoSize,
     /// Keep the camera's own screen on while live view streams to the computer.
     pub keep_camera_screen: bool,
 }
@@ -44,6 +50,7 @@ impl Default for Options {
             save_to: SaveTo::Computer,
             shoot_on_af_fail: true,
             best_quality: true,
+            photo_size: PhotoSize::Small,
             keep_camera_screen: false,
         }
     }
@@ -244,13 +251,17 @@ impl Camera {
             std::thread::sleep(Duration::from_millis(50));
         }
         self.apply_destination()?;
-        if self.opts.best_quality {
-            if let Err(e) = self.choose_best_quality() {
-                log::warn!("could not set best image quality: {e}");
-            }
+        if let Err(e) = self.apply_photo_size() {
+            log::warn!("could not set the image quality: {e}");
         }
         self.poll_events()?;
         Ok(())
+    }
+
+    /// Change which JPEG the camera makes (also applied again on every connect).
+    pub fn set_photo_size(&mut self, size: PhotoSize) -> Result<()> {
+        self.opts.photo_size = size;
+        self.apply_photo_size()
     }
 
     fn apply_destination(&mut self) -> Result<()> {
@@ -291,30 +302,27 @@ impl Camera {
         Ok(())
     }
 
-    fn choose_best_quality(&mut self) -> Result<()> {
+    /// Set the image quality the options ask for (S1 / L Fine), unless they say to leave it alone.
+    fn apply_photo_size(&mut self) -> Result<()> {
+        if !self.opts.best_quality {
+            return Ok(());
+        }
         let Some(p) = self.props.get(&code::IMAGE_FORMAT) else {
             return Ok(());
         };
         let current = props::parse_quality(&p.raw)
             .map(|q| q.0)
             .unwrap_or_default();
-        let Some(best) = p
-            .qualities
-            .iter()
-            .max_by_key(|q| props::jpeg_rank(q))
-            .cloned()
-        else {
+        let Some(want) = props::pick_quality(&p.qualities, &current, self.opts.photo_size) else {
             return Ok(());
         };
-        if props::jpeg_rank(&best) > props::jpeg_rank(&current) {
-            log::info!(
-                "image quality {} -> {}",
-                props::quality_label(&current),
-                props::quality_label(&best)
-            );
-            self.set_quality(&best)?;
-        }
-        Ok(())
+        log::info!(
+            "image quality {} -> {} (photo size {:?})",
+            props::quality_label(&current),
+            props::quality_label(&want),
+            self.opts.photo_size
+        );
+        self.set_quality(&want)
     }
 
     // ---------- plumbing ----------

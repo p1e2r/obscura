@@ -219,6 +219,29 @@ fn handle(req: Request, shared_arc: Arc<Shared>) {
                 Err(_) => err(504, "camera did not answer"),
             }
         }
+        // {"photo_size": "auto" | "full" | "small" | "large" | "camera" | <long side in px>}: which
+        // JPEG the camera makes, now and on every connect (also --photo-size at start)
+        (Method::Get, "/api/options") => {
+            json_resp(200, &json!({"photo_size": shared.status().photo_size}))
+        }
+        (Method::Put | Method::Post, "/api/options") => {
+            let v: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+            let want = match v.get("photo_size") {
+                Some(serde_json::Value::String(s)) => s.clone(),
+                Some(serde_json::Value::Number(n)) => n.to_string(),
+                _ => get("photo_size").to_owned(),
+            };
+            match obscura::PhotoSize::parse(&want) {
+                None => err(400, &format!("unknown photo size {want:?}")),
+                Some(size) => match shared.set_photo_size_blocking(size) {
+                    Ok(quality) => json_resp(
+                        200,
+                        &json!({"ok": true, "photo_size": size.as_str(), "quality": quality}),
+                    ),
+                    Err(e) => err(cam_status(&e, 502), &e),
+                },
+            }
+        }
         (Method::Post, "/api/reconnect") => {
             shared.send(crate::service::Cmd::Reconnect);
             json_resp(200, &json!({"ok": true}))

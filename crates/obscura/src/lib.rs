@@ -20,7 +20,7 @@ pub mod error;
 pub mod ptp;
 pub mod transport;
 
-pub use canon::camera::{Camera, Options, Photo, SaveTo, Setting};
+pub use canon::camera::{Camera, Options, Photo, PhotoSize, SaveTo, Setting};
 pub use error::{Error, Result};
 pub use transport::LinkKind;
 

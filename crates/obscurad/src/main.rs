@@ -86,6 +86,15 @@ fn main() {
     if let Some(d) = val("--photos") {
         cfg.photos_dir = PathBuf::from(d);
     }
+    if let Some(v) = val("--photo-size") {
+        match obscura::PhotoSize::parse(&v) {
+            Some(size) => {
+                cfg.camera.photo_size = size;
+                cfg.camera.best_quality = size != obscura::PhotoSize::Camera;
+            }
+            None => log::warn!("--photo-size {v}: unknown (small, large, camera); ignored"),
+        }
+    }
 
     if let Some(out) = val("--shoot") {
         std::process::exit(shoot_once(&cfg, &out));
@@ -177,6 +186,8 @@ USAGE: obscurad [options]
   --bind <addr>     HTTP address (default 127.0.0.1; 0.0.0.0 for the network)
   --photos <dir>    where photos are saved
   --config <file>   config file
+  --photo-size <s>  JPEG the camera makes: small (S1, ~3000 px; default), large (L Fine),
+                    camera (leave the camera's setting); auto/full and pixel sizes work too
   --list            list cameras on USB
   --shoot <file>    take one photo, save it, exit
   -v, --verbose     debug logging";

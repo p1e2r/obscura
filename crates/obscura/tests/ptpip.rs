@@ -114,5 +114,5 @@ fn wifi_session() {
     }
     assert!(got.is_some());
     let p = cam.capture().unwrap();
-    assert_eq!((p.width, p.height), (3000, 2000));
+    assert_eq!((p.width, p.height), (2976, 1984));
 }

@@ -441,10 +441,32 @@ impl eframe::App for App {
                                 ui.add(egui::DragValue::new(&mut d.port).range(1024..=65535));
                                 ui.end_row();
                             });
-                        ui.checkbox(
-                            &mut d.camera.best_quality,
-                            "Use the largest Fine JPEG on connect",
-                        );
+                        ui.horizontal(|ui| {
+                            use obscura::PhotoSize;
+                            let mut size = if d.camera.best_quality {
+                                d.camera.photo_size
+                            } else {
+                                PhotoSize::Camera
+                            };
+                            let name = |s: PhotoSize| match s {
+                                PhotoSize::Small => "S1 JPEG (about 3000 px, fastest)",
+                                PhotoSize::Large => "Largest Fine JPEG",
+                                PhotoSize::Camera => "Keep the camera's setting",
+                            };
+                            ui.label("Photo size on connect");
+                            egui::ComboBox::from_id_salt("photo_size")
+                                .selected_text(name(size))
+                                .show_ui(ui, |ui| {
+                                    for s in [PhotoSize::Small, PhotoSize::Large, PhotoSize::Camera]
+                                    {
+                                        ui.selectable_value(&mut size, s, name(s));
+                                    }
+                                });
+                            if size != PhotoSize::Camera {
+                                d.camera.photo_size = size;
+                            }
+                            d.camera.best_quality = size != PhotoSize::Camera;
+                        });
                         ui.checkbox(
                             &mut d.camera.shoot_on_af_fail,
                             "Shoot even if autofocus fails",

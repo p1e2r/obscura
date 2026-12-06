@@ -57,8 +57,18 @@ pub mod fault {
     }
 }
 
-const CAPTURE_W: u16 = 3000;
-const CAPTURE_H: u16 = 2000;
+/// Photo size for the image quality set, like the R100 (JPEG part of a RAW+JPEG).
+fn capture_size(quality: &[u8]) -> (u16, u16) {
+    let size = props::parse_quality(quality)
+        .and_then(|(q, _)| q.into_iter().find(|p| p.kind == 1))
+        .map_or(0, |p| p.size);
+    match size {
+        1 => (3984, 2656),
+        0xe => (2976, 1984),
+        0xf => (2400, 1600),
+        _ => (6000, 4000),
+    }
+}
 const LV_W: u16 = 960;
 const LV_H: u16 = 640;
 
@@ -305,7 +315,14 @@ impl SimTransport {
     fn shoot(&mut self) {
         self.shots += 1;
         let t = self.start.elapsed().as_secs_f32();
-        let jpeg = scene(CAPTURE_W, CAPTURE_H, t, 92, self.shots);
+        let (w, h) = capture_size(
+            &self
+                .props
+                .get(&code::IMAGE_FORMAT)
+                .cloned()
+                .unwrap_or_default(),
+        );
+        let jpeg = scene(w, h, t, 92, self.shots);
         let h = self.next_handle;
         self.next_handle += 1;
         let name = format!("IMG_{:04}.JPG", self.shots);

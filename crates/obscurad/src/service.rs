@@ -84,6 +84,8 @@ pub enum Cmd {
     Autofocus(Sender<Result<(), String>>),
     Reconnect,
     Configure(Box<Config>),
+    /// Which JPEG the camera makes (the booth's "Canon photo size"); applied now and on every connect.
+    PhotoSize(obscura::PhotoSize, Sender<Result<String, String>>),
 }
 
 #[derive(Clone)]
@@ -133,6 +135,8 @@ pub struct Status {
     pub battery: String,
     pub shots_left: Option<u32>,
     pub quality: String,
+    /// The photo size asked for: "small" (S1), "large" (L Fine) or "camera" (left alone).
+    pub photo_size: &'static str,
     pub live_view: bool,
     pub live_view_fps: f32,
     /// How long the camera link takes to hand over one live view frame (ms, average of the last
@@ -244,6 +248,15 @@ impl Shared {
             .map_err(|_| "camera did not answer".to_string())?
     }
 
+    /// Change the photo size; answers with the camera's image quality (empty when not connected:
+    /// it is set when the camera connects).
+    pub fn set_photo_size_blocking(&self, size: obscura::PhotoSize) -> Result<String, String> {
+        let (tx, rx) = channel();
+        self.send(Cmd::PhotoSize(size, tx));
+        rx.recv_timeout(Duration::from_secs(15))
+            .map_err(|_| "camera did not answer".to_string())?
+    }
+
     pub fn status(&self) -> Status {
         self.status.lock().unwrap().clone()
     }
@@ -290,6 +303,7 @@ pub fn start(cfg: Config) -> Arc<Shared> {
             battery: String::new(),
             shots_left: None,
             quality: String::new(),
+            photo_size: photo_size_name(&cfg.camera),
             live_view: false,
             live_view_fps: 0.0,
             live_view_read_ms: 0.0,
@@ -381,11 +395,17 @@ impl Service {
                 if last_attempt.is_none_or(|t| t.elapsed() > Duration::from_secs(2)) {
                     last_attempt = Some(Instant::now());
                     self.connect();
+                    // connected: commands go to the camera now (not answered "not connected")
+                    if self.cam.is_some() {
+                        continue;
+                    }
                 }
                 match rx.recv_timeout(Duration::from_millis(250)) {
                     Ok(Cmd::Reconnect) => last_attempt = None,
                     Ok(Cmd::Configure(c)) => {
                         self.cfg = *c;
+                        self.shared.status.lock().unwrap().photo_size =
+                            photo_size_name(&self.cfg.camera);
                         last_attempt = None;
                     }
                     Ok(Cmd::Capture(r)) => {
@@ -398,6 +418,10 @@ impl Service {
                     }
                     Ok(Cmd::Autofocus(r)) => {
                         let _ = r.send(Err(self.not_connected()));
+                    }
+                    Ok(Cmd::PhotoSize(size, r)) => {
+                        self.use_photo_size(size);
+                        let _ = r.send(Ok(String::new()));
                     }
                     Err(RecvTimeoutError::Disconnected) => return,
                     Err(RecvTimeoutError::Timeout) => {}
@@ -602,6 +626,16 @@ impl Service {
         }
     }
 
+    /// Remember the photo size for this and every later connect ("camera" = never change it).
+    fn use_photo_size(&mut self, size: obscura::PhotoSize) {
+        if self.cfg.camera.photo_size != size || !self.cfg.camera.best_quality {
+            log::info!("photo size: {}", size.as_str());
+        }
+        self.cfg.camera.photo_size = size;
+        self.cfg.camera.best_quality = size != obscura::PhotoSize::Camera;
+        self.shared.status.lock().unwrap().photo_size = photo_size_name(&self.cfg.camera);
+    }
+
     fn set_state(&self, st: State, msg: &str) {
         let mut s = self.shared.status.lock().unwrap();
         s.state = st;
@@ -645,6 +679,7 @@ impl Service {
             }
             Cmd::Configure(c) => {
                 self.cfg = *c;
+                self.shared.status.lock().unwrap().photo_size = photo_size_name(&self.cfg.camera);
                 if let Some(cam) = self.cam.take() {
                     let _ = cam.close();
                 }
@@ -657,6 +692,20 @@ impl Service {
                 self.shared.status.lock().unwrap().api =
                     format!("http://{}:{}", host, self.cfg.port);
                 self.set_state(State::Searching, "Applying new settings…");
+            }
+            Cmd::PhotoSize(size, r) => {
+                self.use_photo_size(size);
+                let res = self.cam.as_mut().unwrap().set_photo_size(size);
+                if let Err(e) = &res {
+                    log::warn!("photo size {}: {e}", size.as_str());
+                }
+                self.refresh_status();
+                let fatal = res.as_ref().err().is_some_and(|e| e.is_fatal());
+                let quality = self.shared.status.lock().unwrap().quality.clone();
+                let _ = r.send(res.map(|_| quality).map_err(|e| e.to_string()));
+                if fatal {
+                    return Err(Error::Disconnected);
+                }
             }
             Cmd::Autofocus(r) => {
                 let res = self.cam.as_mut().unwrap().autofocus();
@@ -803,6 +852,15 @@ impl Service {
             s.live_view_fps = 0.0;
         }
         s.settings = settings;
+    }
+}
+
+/// The photo size the options ask for, as the status shows it.
+pub fn photo_size_name(o: &obscura::Options) -> &'static str {
+    if o.best_quality {
+        o.photo_size.as_str()
+    } else {
+        obscura::PhotoSize::Camera.as_str()
     }
 }
 
@@ -1007,12 +1065,37 @@ mod tests {
             r.starts_with("HTTP/1.1 200") && r.contains("X-Photo-Name"),
             "{r}"
         );
+        // photo size: S1 by default (an app that says nothing), L Fine for "full", kept on reconnect
+        assert_eq!(sh.status().photo_size, "small");
+        assert_eq!(sh.status().quality, "S1 Fine JPEG");
+        assert!(r.contains("X-Photo-Width: 2976"), "{r}");
+        let put = |v: &str| {
+            ask(&format!("PUT /api/options HTTP/1.1\r\nHost: localhost\r\nOrigin: app://booth\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{v}", v.len()))
+        };
+        let r = put(r#"{"photo_size":"nonsense"}"#);
+        assert!(r.starts_with("HTTP/1.1 400"), "{r}");
+        let r = put(r#"{"photo_size":"full"}"#);
+        assert!(
+            r.starts_with("HTTP/1.1 200") && r.contains("L Fine JPEG"),
+            "{r}"
+        );
+        let r = ask("POST /api/capture?timeout=15 HTTP/1.1\r\nHost: localhost\r\nOrigin: app://booth\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+        assert!(r.contains("X-Photo-Width: 6000"), "{r}");
         fault::set(Fault::Unplugged);
         wait_for("searching", 10, || sh.status().state == State::Searching);
         let r = ask("POST /api/capture?timeout=15 HTTP/1.1\r\nHost: localhost\r\nOrigin: app://booth\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
         assert!(r.starts_with("HTTP/1.1 503"), "{r}");
         fault::set(Fault::None);
         wait_for("ready again", 20, || sh.status().state == State::Ready);
+        assert_eq!(sh.status().quality, "L Fine JPEG");
+        let r = put(r#"{"photo_size":"auto"}"#);
+        // (answered at once with the quality, or remembered for the connect still under way)
+        assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+        wait_for("S1 after the switch", 10, || {
+            sh.status().state == State::Ready && sh.status().quality == "S1 Fine JPEG"
+        });
+        let r = ask("GET /api/options HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        assert!(r.contains(r#""photo_size":"small""#), "{r}");
 
         let _ = std::fs::remove_dir_all(dir);
     }

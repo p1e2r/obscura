@@ -104,6 +104,7 @@ Default address `http://127.0.0.1:5513` (set `bind` to `0.0.0.0` to allow other 
 | PUT | `/api/settings` | Several at once: `{"iso":"400","aperture":"5.6"}` |
 | POST | `/api/autofocus` | Half-press autofocus |
 | POST | `/api/reconnect` | Drop and reconnect the camera |
+| GET/PUT | `/api/options` | `{"photo_size":"small"}`: the JPEG the camera makes, now and on every connect — `small` (S1, about 3000 px; default, also `auto` or a long side up to 3000), `large` (largest Fine JPEG; also `full`; a RAW + L Fine set on the camera stays), `camera` (leave it). Also `--photo-size` at start |
 
 Values are written the way the camera shows them (`"400"`, `"1/125"`, `"5.6"`, `"+1/3"`, `"Daylight"`, `"L Fine JPEG"`). Close enough also works: `"f/5.6"`, `"ISO 400"`, `"1/125s"`, `"-0.7"`, or a raw value like `"0x58"`.
 
@@ -146,7 +147,7 @@ std::fs::write(&photo.name, &photo.data)?;
 cam.close()?;
 ```
 
-`Options`: `save_to` (`Computer` — fastest, nothing written to the card — or `Card`), `shoot_on_af_fail` (take the picture even if autofocus can't lock; default on), `best_quality` (largest Fine JPEG on connect; default on), `keep_camera_screen`.
+`Options`: `save_to` (`Computer` — fastest, nothing written to the card — or `Card`), `shoot_on_af_fail` (take the picture even if autofocus can't lock; default on), `best_quality` (set the image quality on connect; default on), `photo_size` (`Small` — S1 JPEG, about 3000 px, the default — `Large` — largest Fine JPEG; a RAW + L Fine set on the camera is kept — or `Camera` — leave it alone), `keep_camera_screen`.
 
 ## Status
 
