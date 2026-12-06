@@ -67,7 +67,12 @@ With the WinUSB driver Obscura talks to the camera directly.
 - If Obscura can't open the camera on WinUSB for a minute and a half, it asks the task to give the
   camera back to Windows' driver and stops asking for WinUSB on that PC
   (`%ProgramData%\ObscuraDriver\request\keep-windows-driver.txt`; delete it to try again).
-- `camera-driver.ps1 restore` (as administrator) gives the camera back to Windows' driver by hand.
+- `camera-driver.ps1 install` (as administrator, by hand, e.g. from the photobooth's staff menu) does
+  what Zadig does for the camera and also sets the task up again; it reports the outcome in
+  `%ProgramData%\ObscuraDriver\last-result.json` (with `-RunId`).
+- `camera-driver.ps1 restore -Keep` (as administrator) gives the camera back to Windows' driver by hand
+  (also a WinUSB/libusbK driver Zadig installed for it) and keeps it there; `allow` lets WinUSB be tried
+  again. `status` (any user) prints what the camera and the setup look like, as JSON.
   Set `"usb_driver": "windows"` in Obscura's config to never swap.
 
 After the swap, Windows Photos, EOS Utility and EOS Webcam Utility no longer see the camera.

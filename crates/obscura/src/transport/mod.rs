@@ -44,6 +44,12 @@ pub trait Transport: Send {
     /// Reset the transaction counter after a new session is opened.
     fn reset_transaction_id(&mut self) {}
 
+    /// Try to get a link that stopped answering going again (USB: the Still Image class reset).
+    /// False when there is nothing to try.
+    fn recover(&mut self) -> bool {
+        false
+    }
+
     /// True when something below us (the Windows camera driver) already
     /// opened the PTP session, so we must not open or close it ourselves.
     fn owns_session(&self) -> bool {

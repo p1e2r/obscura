@@ -55,10 +55,27 @@ fn werr(e: windows::core::Error) -> Error {
 
 /// Canon cameras the Windows camera driver knows about.
 pub fn list() -> Result<Vec<WpdCameraInfo>> {
+    Ok(list_all()?.into_iter().filter(is_canon).collect())
+}
+
+fn is_canon(c: &WpdCameraInfo) -> bool {
+    c.id.to_lowercase().contains("vid_04a9")
+        || c.manufacturer.to_lowercase().contains("canon")
+        || c.name.to_lowercase().contains("canon")
+}
+
+/// Every device Windows Portable Devices lists right now (phones, cameras, ...).
+pub fn list_all() -> Result<Vec<WpdCameraInfo>> {
     com_init();
     unsafe {
         let mgr: IPortableDeviceManager =
             CoCreateInstance(&PortableDeviceManager, None, CLSCTX_INPROC_SERVER).map_err(werr)?;
+        // The device list is made once per program and kept: without this, a camera that came
+        // back to Windows' driver after Obscura started (from WinUSB, after a replug) is never
+        // seen again until Obscura restarts.
+        if let Err(e) = mgr.RefreshDeviceList() {
+            log::debug!("Windows Portable Devices: RefreshDeviceList: {e}");
+        }
         let mut n = 0u32;
         mgr.GetDevices(std::ptr::null_mut(), &mut n).map_err(werr)?;
         if n == 0 {
@@ -76,16 +93,33 @@ pub fn list() -> Result<Vec<WpdCameraInfo>> {
             let name = get_str(|b, l| mgr.GetDeviceFriendlyName(pid, b, l));
             let manufacturer = get_str(|b, l| mgr.GetDeviceManufacturer(pid, b, l));
             CoTaskMemFree(Some(id.0 as *const _));
-            let lower = id_s.to_lowercase();
-            if lower.contains("vid_04a9") || manufacturer.to_lowercase().contains("canon") {
-                out.push(WpdCameraInfo {
-                    id: id_s,
-                    name,
-                    manufacturer,
-                });
-            }
+            out.push(WpdCameraInfo {
+                id: id_s,
+                name,
+                manufacturer,
+            });
         }
         Ok(out)
+    }
+}
+
+/// What Windows Portable Devices lists, when it has no Canon camera: logged when it changes (this
+/// is asked every few seconds while no camera is found).
+fn log_devices(all: &[WpdCameraInfo]) {
+    use std::sync::Mutex;
+    static LAST: Mutex<Option<String>> = Mutex::new(None);
+    let text = if all.is_empty() {
+        "none".to_owned()
+    } else {
+        all.iter()
+            .map(|c| format!("{} [{}] {}", c.name, c.manufacturer, c.id))
+            .collect::<Vec<_>>()
+            .join("; ")
+    };
+    let mut last = LAST.lock().unwrap();
+    if last.as_deref() != Some(text.as_str()) {
+        log::info!("Windows Portable Devices: no Canon camera; devices: {text}");
+        *last = Some(text);
     }
 }
 
@@ -106,15 +140,26 @@ unsafe fn get_str(f: impl Fn(PWSTR, *mut u32) -> windows::core::Result<()>) -> S
 impl WpdTransport {
     /// Open the first Canon camera (or the one whose id/name contains `filter`).
     pub fn open(filter: Option<&str>) -> Result<WpdTransport> {
-        let cams = list()?;
+        let all = list_all()?;
+        let cams: Vec<_> = all.iter().filter(|c| is_canon(c)).collect();
+        // (the serial filter is for WinUSB; a Windows device id spells it its own way: any case)
         let cam = cams
-            .into_iter()
-            .find(|c| filter.is_none_or(|f| f.is_empty() || c.id.contains(f) || c.name.contains(f)))
-            .ok_or_else(|| {
-                Error::NotFound(
-                    "no Canon camera in Windows devices (is it switched on and plugged in?)".into(),
-                )
-            })?;
+            .iter()
+            .find(|c| {
+                filter.is_none_or(|f| {
+                    f.is_empty()
+                        || c.id.to_lowercase().contains(&f.to_lowercase())
+                        || c.name.contains(f)
+                })
+            })
+            .or_else(|| cams.first())
+            .map(|c| (*c).clone());
+        let Some(cam) = cam else {
+            log_devices(&all);
+            return Err(Error::NotFound(
+                "no Canon camera in Windows devices (is it switched on and plugged in?)".into(),
+            ));
+        };
         unsafe {
             let info: IPortableDeviceValues =
                 CoCreateInstance(&PortableDeviceValues, None, CLSCTX_INPROC_SERVER)

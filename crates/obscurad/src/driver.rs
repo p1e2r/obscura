@@ -88,6 +88,7 @@ mod imp {
         /// connections on WinUSB in a row that died within seconds
         short_sessions: u32,
         last_restore: Option<Instant>,
+        told_not_installed: bool,
     }
 
     impl Driver {
@@ -104,7 +105,11 @@ mod imp {
                 return;
             }
             self.last_restore = Some(Instant::now());
-            run_task("restore");
+            if run_task("restore") {
+                log::warn!("asked Windows to give the camera back to its own camera driver");
+            } else {
+                log::error!("could not ask Windows to give the camera back to its own driver (the \"{TASK}\" task is missing or refused): use the booth staff menu, Camera driver, \"Use Windows' camera driver again\", or run Booth Setup again");
+            }
         }
 
         /// Connected. `link` is the transport description ("... (Windows driver)" for WPD).
@@ -174,28 +179,50 @@ mod imp {
 
         /// A connect attempt failed with something other than "no camera".
         pub fn open_failed(&mut self, e: &obscura::Error) {
+            // a driver Obscura can't use at all (libusbK / libusb0 from Zadig): straight back
+            let foreign = matches!(e, obscura::Error::WrongDriver(d)
+                if !d.is_empty() && !d.eq_ignore_ascii_case("wudfrd"));
             // only what says the driver can't be used: a camera that answers "busy" or refuses
             // remote mode (in a menu, playback) works fine, it is just not ready yet
-            if !matches!(
-                e,
-                obscura::Error::Usb(_) | obscura::Error::Timeout(_) | obscura::Error::Protocol(_)
-            ) {
+            if !foreign
+                && !matches!(
+                    e,
+                    obscura::Error::Usb(_)
+                        | obscura::Error::Timeout(_)
+                        | obscura::Error::Protocol(_)
+                )
+            {
                 return;
             }
             let err = e.to_string();
             // (also after giving up before: a restore that was lost or failed is asked for again)
-            if !installed() || !super::on_winusb() {
+            if !foreign && !super::on_winusb() {
                 return;
             }
             let since = *self.failing_since.get_or_insert_with(Instant::now);
             self.fails += 1;
-            // ~2 s between attempts: a minute and a half of failures in a row
-            if self.fails >= 30 && since.elapsed() > Duration::from_secs(90) {
-                self.failing_since = None;
-                self.fails = 0;
-                log::error!("camera on WinUSB but it can't be opened ({err}); going back to Windows' driver");
-                self.restore("Obscura could not use the camera on WinUSB on this PC");
+            // ~2 s between attempts: a minute and a half of failures in a row (a foreign driver: 3)
+            let due = if foreign {
+                self.fails >= 3
+            } else {
+                self.fails >= 30 && since.elapsed() > Duration::from_secs(90)
+            };
+            if !due {
+                return;
             }
+            self.failing_since = None;
+            self.fails = 0;
+            if !installed() {
+                if !self.told_not_installed {
+                    self.told_not_installed = true;
+                    log::error!("the camera can't be used ({err}), and the camera driver switch is not set up on this PC, so Obscura can't put it back on Windows' driver by itself: use the booth staff menu, Camera driver, \"Use Windows' camera driver again\" (or run Booth Setup again)");
+                }
+                return;
+            }
+            log::error!(
+                "the camera can't be used on this driver ({err}); going back to Windows' driver"
+            );
+            self.restore("Obscura could not use the camera on WinUSB on this PC");
         }
     }
 }
@@ -203,13 +230,12 @@ mod imp {
 #[cfg(windows)]
 pub use imp::Driver;
 
-/// True when a Canon camera is bound to WinUSB (listed by the USB transport but not by WPD).
+/// True when a Canon camera is bound to WinUSB (the driver Windows reports for it).
 #[cfg(windows)]
 pub fn on_winusb() -> bool {
-    let wpd = obscura::transport::wpd::list()
-        .map(|l| !l.is_empty())
-        .unwrap_or(false);
-    !wpd && obscura::list_usb().map(|l| !l.is_empty()).unwrap_or(false)
+    obscura::list_usb()
+        .map(|l| l.iter().any(|c| c.driver.eq_ignore_ascii_case("winusb")))
+        .unwrap_or(false)
 }
 
 #[cfg(not(windows))]

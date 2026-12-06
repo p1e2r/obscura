@@ -39,6 +39,20 @@ pub enum Error {
     Capture(String),
     #[error("not supported: {0}")]
     Unsupported(String),
+    /// Windows: the camera is bound to a driver Obscura can't open it through directly (it is
+    /// neither on WinUSB nor visible through Windows' own camera driver).
+    #[error("{}", wrong_driver_text(.0))]
+    WrongDriver(String),
+}
+
+fn wrong_driver_text(driver: &str) -> String {
+    let d = match driver.to_ascii_lowercase().as_str() {
+        "" => "an unknown driver".to_owned(),
+        "wudfrd" => "Windows' own camera driver, which did not list it".to_owned(),
+        "libusbk" | "libusb0" => format!("the {driver} driver (from Zadig)"),
+        _ => format!("the '{driver}' driver"),
+    };
+    format!("the camera is on {d}, which Obscura can't use: switch it to WinUSB or back to Windows' camera driver")
 }
 
 impl Error {

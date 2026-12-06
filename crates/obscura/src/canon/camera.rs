@@ -12,6 +12,8 @@ use crate::transport::{DataPhase, LinkKind, Transport};
 
 const T_SHORT: Duration = Duration::from_secs(5);
 const T_LONG: Duration = Duration::from_secs(20);
+/// The first question after opening the link.
+const T_FIRST: Duration = Duration::from_secs(10);
 const DOWNLOAD_CHUNK: u32 = 1 << 20;
 const FORMAT_JPEG: u16 = 0x3801;
 
@@ -161,9 +163,17 @@ impl Camera {
     }
 
     pub fn open(mut t: Box<dyn Transport>, opts: Options) -> Result<Camera> {
-        let r = t
-            .transaction(op::GET_DEVICE_INFO, &[], DataPhase::In, T_SHORT)?
-            .check("GetDeviceInfo")?;
+        // (longer than usual: a camera that was just moved to another driver can take a moment)
+        let r = match t.transaction(op::GET_DEVICE_INFO, &[], DataPhase::In, T_FIRST) {
+            // a camera left in the middle of something (by Windows' driver, or a program that was
+            // killed) answers nothing until it is reset
+            Err(e @ (Error::Timeout(_) | Error::Usb(_) | Error::Protocol(_))) if t.recover() => {
+                log::warn!("the camera did not answer ({e}); reset the USB link, trying again");
+                t.transaction(op::GET_DEVICE_INFO, &[], DataPhase::In, T_FIRST)?
+            }
+            other => other?,
+        }
+        .check("GetDeviceInfo")?;
         let info = DeviceInfo::parse(&r.data)?;
         log::info!(
             "camera: {} {} (firmware {}, serial {})",
