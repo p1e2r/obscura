@@ -24,7 +24,9 @@
 
 param([string]$Mode = '', [string]$RunId = '', [switch]$Keep)
 $ErrorActionPreference = 'Continue'
-$Version = '4'
+# (progress records come out as CLIXML noise when the output is redirected)
+$ProgressPreference = 'SilentlyContinue'
+$Version = '5'
 $Base = Join-Path $env:ProgramData 'ObscuraDriver'
 $Task = 'Obscura camera driver'
 $Canon = '04A9'
@@ -56,7 +58,7 @@ if (-not $ReadOnly) { New-Item -ItemType Directory -Force -Path (Join-Path $Base
 function Log($m) {
     $line = "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') [$Mode] $m"
     if ($ReadOnly) { return }
-    Write-Output $line
+    Write-Host $line # (not Write-Output: that would become part of what the calling function returns)
     try {
         if ((Test-Path $LogFile) -and (Get-Item $LogFile).Length -gt 1MB) { Remove-Item $LogFile -Force }
         Add-Content -Path $LogFile -Value $line -Encoding UTF8
@@ -94,34 +96,43 @@ function Get-CanonDevices {
         if ($d.InstanceId -notmatch "^USB\\VID_$Canon&PID_([0-9A-F]{4})\\") { continue }
         $pid_ = $Matches[1].ToUpper()
         $kids = @($all | Where-Object { $_.InstanceId -match "^USB\\VID_$Canon&PID_$pid_&MI_([0-9A-F]{2})\\" })
-        $dev = $d; $iid = $null
+        $dev = $d; $iid = $null; $noStill = $false
+        # what each interface node of a composite is (for the log and the status)
+        $functions = @($kids | Sort-Object InstanceId | ForEach-Object {
+                $null = $_.InstanceId -match '&MI_([0-9A-F]{2})\\'
+                $ks = Prop $_.InstanceId 'DEVPKEY_Device_Service'
+                "MI_$($Matches[1]) $($_.FriendlyName) ($(if ($ks) { $ks } else { 'no driver' }))"
+            }) -join '; '
         if ($kids.Count) {
-            # the still-image (PTP) interface: USB class 06; else the one Windows calls a camera; else the first
+            # the still-image (PTP) interface: USB class 06, or the one Windows calls a camera. Never
+            # another function (webcam, audio, the smartphone connection): none of those is the camera.
             $pick = $kids | Where-Object { (@(Prop $_.InstanceId 'DEVPKEY_Device_CompatibleIds') -join ' ') -match 'Class_06' } | Select-Object -First 1
             if (-not $pick) { $pick = $kids | Where-Object { $_.Class -in @('WPD', 'Image') } | Select-Object -First 1 }
-            if (-not $pick) { $pick = $kids | Sort-Object InstanceId | Select-Object -First 1 }
-            $dev = $pick
-            $null = $dev.InstanceId -match '&MI_([0-9A-F]{2})\\'
-            $iid = [Convert]::ToInt32($Matches[1], 16)
+            if ($pick) {
+                $dev = $pick
+                $null = $dev.InstanceId -match '&MI_([0-9A-F]{2})\\'
+                $iid = [Convert]::ToInt32($Matches[1], 16)
+            } else { $noStill = $true }
         }
         $svc = Prop $dev.InstanceId 'DEVPKEY_Device_Service'
         $compat = @(Prop $dev.InstanceId 'DEVPKEY_Device_CompatibleIds') -join ' '
         $problem = Prop $dev.InstanceId 'DEVPKEY_Device_ProblemCode'
         $printer = ($d.Class -in @('Printer', 'PrintQueue')) -or ($svc -eq 'usbprint') -or ($compat -match 'Class_07')
-        $still = ($dev.Class -in @('WPD', 'Image')) -or ($svc -like 'WUDF*') -or ($svc -eq 'WinUSB') -or ($compat -match 'Class_06')
+        $still = (-not $noStill) -and (($dev.Class -in @('WPD', 'Image')) -or ($svc -like 'WUDF*') -or ($svc -eq 'WinUSB') -or ($compat -match 'Class_06'))
         [pscustomobject]@{
             Pid = $pid_; Id = $dev.InstanceId; Device = $d.InstanceId; Name = $dev.FriendlyName; Service = $svc
             Class = $dev.Class; Status = [string]$dev.Status; Problem = $(if ($problem) { [int]$problem } else { 0 })
             Composite = [bool]$kids.Count; Iid = $iid; StillImage = [bool]$still; Known = ($pid_ -in $KnownPids)
-            Printer = [bool]$printer; Driver = (Driver-Kind $svc $dev.Class)
+            Printer = [bool]$printer; Driver = (Driver-Kind $svc $dev.Class); NoStill = $noStill; Functions = $functions
         }
     }
 }
 # the Canon cameras among them (a Canon printer is not one)
-function Get-Cameras { @(Get-CanonDevices | Where-Object { -not $_.Printer -and ($_.StillImage -or $_.Known) }) }
+# (a known camera model counts even without a driver, but not a composite that shows no camera function)
+function Get-Cameras { @(Get-CanonDevices | Where-Object { -not $_.Printer -and ($_.StillImage -or ($_.Known -and -not $_.NoStill)) }) }
 # Canon devices that are not cameras right now: a camera in another USB mode (webcam / movie / PC
 # connection off), or a Canon printer
-function Get-OtherCanon { @(Get-CanonDevices | Where-Object { -not $_.Printer -and -not ($_.StillImage -or $_.Known) }) }
+function Get-OtherCanon { @(Get-CanonDevices | Where-Object { -not $_.Printer -and -not ($_.StillImage -or ($_.Known -and -not $_.NoStill)) }) }
 
 # Memory integrity (HVCI) on: Windows may refuse to load drivers it does not trust
 function Get-Hvci {
@@ -207,8 +218,9 @@ function Switch-ToWinUsb {
         $other = @(Get-OtherCanon)
         if ($other.Count) {
             $o = $other[0]
-            Log "a Canon device is plugged in but not as a camera: $($o.Name) ($($o.Device), class $($o.Class)): set the camera to its normal photo/PC connection"
-            return @{ Reason = 'other-mode'; Message = "$($o.Name) ($($o.Device))" }
+            $f = if ($o.Functions) { "; its functions: $($o.Functions)" } else { '' }
+            Log "a Canon is plugged in but shows no camera (still-image) function: $($o.Name) ($($o.Device), class $($o.Class))$f. On the camera set the USB connection to Computer (not smartphone or webcam), then plug it in again"
+            return @{ Reason = 'other-mode'; Message = "$($o.Name) ($($o.Device))$f" }
         }
         Log 'no Canon camera plugged in and switched on: will switch it the next time Obscura sees it'
         return @{ Reason = 'no-camera' }
@@ -216,6 +228,7 @@ function Switch-ToWinUsb {
     $res = @{ Reason = 'already'; Raw = '' }
     foreach ($c in $cams) {
         if ($c.Service -eq 'WinUSB') { Log "$($c.Name) ($($c.Id)) already uses WinUSB"; continue }
+        if ($c.Service -in @('libusbK', 'libusb0')) { Remove-ForeignDriver $c }
         Log "switching $($c.Name) ($($c.Id), driver: $($c.Service), class: $($c.Class)) to WinUSB"
         # what Zadig does: an INF for this camera that uses Windows' own WinUSB, a catalog signed with a
         # certificate made for it (installed as trusted on this PC), then the install for the device
@@ -256,17 +269,49 @@ function Switch-ToWinUsb {
     return $res
 }
 
-# -> @{ Reason = restored | no-camera | failed; Message }
-function Restore-WindowsDriver {
-    # our own driver packages, and libwdi's WinUSB ones for a Canon camera (Zadig, by hand)
-    $ours = @(Get-ChildItem (Join-Path $env:windir 'INF\oem*.inf') -ErrorAction SilentlyContinue |
+# The driver packages Obscura or Zadig put on a Canon camera: ours, and libwdi/libusbK/libusb0 ones
+# for VID 04A9.
+function Get-CameraInfs {
+    @(Get-ChildItem (Join-Path $env:windir 'INF\oem*.inf') -ErrorAction SilentlyContinue |
         Where-Object {
             (Select-String -Path $_.FullName -Pattern 'Canon EOS camera \(Obscura\)' -Quiet) -or
             ((Select-String -Path $_.FullName -Pattern 'libwdi|libusbK|libusb0|libusb-win32' -Quiet) -and (Select-String -Path $_.FullName -Pattern "VID_$Canon" -Quiet))
         })
+}
+# Takes a driver Zadig left on the camera (libusbK, libusb0) off it, before WinUSB goes on.
+function Remove-ForeignDriver($c) {
+    Log "removing $($c.Id) from $($c.Service) (left by Zadig or another tool) first"
+    pnputil /remove-device "$($c.Id)" 2>&1 | Out-Null
+    foreach ($inf in @(Get-CameraInfs | Where-Object { (Select-String -Path $_.FullName -Pattern 'libusbK|libusb0|libusb-win32' -Quiet) })) {
+        $o = pnputil /delete-driver $inf.Name /uninstall /force 2>&1 | Out-String
+        Log "deleting driver package $($inf.Name): $($o.Trim() -replace '\s+', ' ')"
+    }
+    pnputil /scan-devices 2>&1 | Out-Null
+    Start-Sleep -Seconds 3
+}
+
+# -> @{ Reason = restored | no-camera | failed; Message }
+function Restore-WindowsDriver {
+    $ours = Get-CameraInfs
     foreach ($c in @(Get-Cameras)) {
-        # (also the other drivers Zadig can put on it: libusbK, libusb0)
-        if ($c.Service -in @('WinUSB', 'libusbK', 'libusb0')) { Log "removing $($c.Id) from $($c.Service)"; pnputil /remove-device "$($c.Id)" 2>&1 | Out-Null }
+        # also the other drivers Zadig can put on it (libusbK, libusb0), and an interface left with
+        # no driver at all: removed, and the rescan gives it Windows' camera driver again
+        if ($c.Service -in @('WinUSB', 'libusbK', 'libusb0') -or $c.Driver -eq 'none') {
+            Log "removing $($c.Id) from $(if ($c.Service) { $c.Service } else { 'no driver' })"
+            pnputil /remove-device "$($c.Id)" 2>&1 | Out-Null
+        }
+    }
+    # WinUSB / libusbK / libusb0 on any other function of a Canon (Zadig on the wrong interface, e.g.
+    # the smartphone connection), and a composite Canon whose camera function Windows did not make a
+    # device for: removed too, the rescan starts them over
+    foreach ($k in @(Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -match "^USB\\VID_$Canon&PID_[0-9A-F]{4}&MI_" })) {
+        $ks = Prop $k.InstanceId 'DEVPKEY_Device_Service'
+        if ($ks -in @('WinUSB', 'libusbK', 'libusb0')) { Log "removing $($k.InstanceId) ($($k.FriendlyName)) from $ks"; pnputil /remove-device "$($k.InstanceId)" 2>&1 | Out-Null }
+    }
+    foreach ($o in @(Get-OtherCanon | Where-Object { $_.NoStill })) {
+        Log "removing $($o.Device) (no camera function: $($o.Functions)) so Windows sets it up again"
+        pnputil /remove-device "$($o.Device)" /subtree 2>&1 | Out-Null
+        if ($LASTEXITCODE -ne 0) { pnputil /remove-device "$($o.Device)" 2>&1 | Out-Null } # (older pnputil: no /subtree)
     }
     $fail = ''
     foreach ($inf in $ours) {
@@ -278,7 +323,13 @@ function Restore-WindowsDriver {
     pnputil /scan-devices 2>&1 | Out-Null
     $now = Wait-Driver 'windows' 10
     foreach ($c in $now) { Log "now: $($c.Name) ($($c.Id)) uses $($c.Service)" }
-    if (-not $now.Count) { return @{ Reason = 'no-camera'; Message = $fail } }
+    if (-not $now.Count) {
+        # (still plugged in in its smartphone / webcam USB mode: the drivers are clean now, the camera
+        # setting is what is left)
+        $other = @(Get-OtherCanon)
+        if ($other.Count) { return @{ Reason = 'other-mode'; Message = "$($other[0].Name) ($($other[0].Device)); its functions: $($other[0].Functions)" } }
+        return @{ Reason = 'no-camera'; Message = $fail }
+    }
     if (@($now | Where-Object { $_.Driver -in @('winusb', 'other') }).Count) { return @{ Reason = 'failed'; Message = $(if ($fail) { $fail } else { 'the camera is still not on Windows'' driver' }) } }
     return @{ Reason = 'restored' }
 }
@@ -373,7 +424,7 @@ function Status {
         keep = $(if (Test-Path $KeepFile) { ((Get-Content $KeepFile -TotalCount 1) -as [string]).Trim() } else { $null })
         mode = $(if (Test-Path $mf) { ((Get-Content $mf -TotalCount 1) -as [string]).Trim() } else { '' })
         cameras = @($cams | ForEach-Object { [ordered]@{ pid = $_.Pid; id = $_.Id; name = $_.Name; service = $_.Service; class = $_.Class; driver = $_.Driver; problem = $_.Problem; status = $_.Status; known = $_.Known } })
-        other = @($other | ForEach-Object { [ordered]@{ pid = $_.Pid; id = $_.Device; name = $_.Name; class = $_.Class; service = $_.Service } })
+        other = @($other | ForEach-Object { [ordered]@{ pid = $_.Pid; id = $_.Device; name = $_.Name; class = $_.Class; service = $_.Service; noStill = $_.NoStill; functions = $_.Functions } })
         hvci = (Get-Hvci)
         admin = (Is-Admin)
         log = $log
@@ -430,7 +481,7 @@ switch ($Mode) {
             Log 'keeping Windows'' driver from now on (until WinUSB is allowed again)'
         }
         $s = Restore-WindowsDriver
-        $ok = $s.Reason -in @('restored', 'no-camera')
+        $ok = $s.Reason -in @('restored', 'no-camera', 'other-mode')
         if (-not $ok) { $exit = 1 }
         Write-Result ([ordered]@{ ok = $ok; reason = $s.Reason; message = $s.Message; keep = [bool]$Keep })
     }

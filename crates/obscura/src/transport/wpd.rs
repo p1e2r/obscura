@@ -103,8 +103,8 @@ pub fn list_all() -> Result<Vec<WpdCameraInfo>> {
     }
 }
 
-/// What Windows Portable Devices lists, when it has no Canon camera: logged when it changes (this
-/// is asked every few seconds while no camera is found).
+/// What Windows Portable Devices lists, when it has no Canon camera: logged when it changes and
+/// every 30 s (this is asked every few seconds while no camera is found).
 fn log_devices(all: &[WpdCameraInfo]) {
     use std::sync::Mutex;
     static LAST: Mutex<Option<String>> = Mutex::new(None);
@@ -116,10 +116,16 @@ fn log_devices(all: &[WpdCameraInfo]) {
             .collect::<Vec<_>>()
             .join("; ")
     };
+    static AT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     let mut last = LAST.lock().unwrap();
-    if last.as_deref() != Some(text.as_str()) {
+    let mut at = AT.lock().unwrap();
+    // when it changes, and at least every 30 s while it doesn't
+    if last.as_deref() != Some(text.as_str())
+        || at.is_none_or(|t| t.elapsed() > std::time::Duration::from_secs(30))
+    {
         log::info!("Windows Portable Devices: no Canon camera; devices: {text}");
         *last = Some(text);
+        *at = Some(std::time::Instant::now());
     }
 }
 

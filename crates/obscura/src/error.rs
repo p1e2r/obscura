@@ -48,11 +48,19 @@ pub enum Error {
 fn wrong_driver_text(driver: &str) -> String {
     let d = match driver.to_ascii_lowercase().as_str() {
         "" => "an unknown driver".to_owned(),
+        "(missing)" => {
+            return "Windows shows no device for the camera's still-image (PTP) interface (only its other functions): set the camera's USB connection to Computer, unplug it and plug it in again; if that does not help, put Windows' camera driver back on it".to_owned();
+        }
+        "(none)" => {
+            return "the camera's still-image (PTP) interface has no driver in Windows (Device Manager: a yellow mark): put Windows' camera driver back on it, or install WinUSB for it".to_owned();
+        }
         // (WUDFRd / WUDFWpdMtp: the service names Windows gives its camera (MTP) driver)
         w if w.starts_with("wudf") => {
             "Windows' own camera driver, which did not list it".to_owned()
         }
         "libusbk" | "libusb0" => format!("the {driver} driver (from Zadig)"),
+        "usbccgp" => "Windows' composite USB driver only (its still-image interface was not found)"
+            .to_owned(),
         _ => format!("the '{driver}' driver"),
     };
     format!("the camera is on {d}, which Obscura can't use: switch it to WinUSB or back to Windows' camera driver")

@@ -179,11 +179,14 @@ mod imp {
 
         /// A connect attempt failed with something other than "no camera".
         pub fn open_failed(&mut self, e: &obscura::Error) {
-            // a driver Obscura can't use at all (libusbK / libusb0 from Zadig): straight back
+            // a driver Obscura can't use at all (libusbK / libusb0 from Zadig), or none on the camera's
+            // interface: straight back
             // (only those: Windows' own camera driver reports as WUDFRd or WUDFWpdMtp, and a
             // camera on it that Windows did not list yet must not count as "can't use WinUSB")
             let foreign = matches!(e, obscura::Error::WrongDriver(d)
-                if d.eq_ignore_ascii_case("libusbk") || d.eq_ignore_ascii_case("libusb0"));
+                if d.eq_ignore_ascii_case("libusbk") || d.eq_ignore_ascii_case("libusb0")
+                    || d == obscura::transport::usb::NO_DRIVER
+                    || d == obscura::transport::usb::MISSING);
             // only what says the driver can't be used: a camera that answers "busy" or refuses
             // remote mode (in a menu, playback) works fine, it is just not ready yet
             if !foreign

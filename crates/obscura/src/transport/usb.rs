@@ -59,7 +59,7 @@ pub fn list() -> Result<Vec<UsbCameraInfo>> {
         .wait()
         .map_err(|e| Error::Usb(e.to_string()))?;
     Ok(devices
-        .filter(|d| d.vendor_id() == CANON_VID && d.interfaces().any(|i| i.class() == 6))
+        .filter(|d| d.vendor_id() == CANON_VID && still_interface(d).is_some())
         .map(|d| UsbCameraInfo {
             vendor_id: d.vendor_id(),
             product_id: d.product_id(),
@@ -81,10 +81,113 @@ pub fn list() -> Result<Vec<UsbCameraInfo>> {
         .collect())
 }
 
+/// One interface of the device's configuration, as its descriptor says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Intf {
+    pub number: u8,
+    pub class: u8,
+    pub subclass: u8,
+    pub protocol: u8,
+    pub name: String,
+}
+
+fn interfaces_of(d: &nusb::DeviceInfo) -> Vec<Intf> {
+    d.interfaces()
+        .map(|i| Intf {
+            number: i.interface_number(),
+            class: i.class(),
+            subclass: i.subclass(),
+            protocol: i.protocol(),
+            name: i.interface_string().unwrap_or("").to_owned(),
+        })
+        .collect()
+}
+
+/// The still-image (PTP) interface: class 06, subclass 01, protocol 01 first, else any class 06.
+/// Never another one (a webcam, audio or smartphone interface).
+pub fn pick_still(intfs: &[Intf]) -> Option<u8> {
+    intfs
+        .iter()
+        .find(|i| i.class == 6 && i.subclass == 1 && i.protocol == 1)
+        .or_else(|| intfs.iter().find(|i| i.class == 6))
+        .map(|i| i.number)
+}
+
+pub fn describe_interfaces(intfs: &[Intf]) -> String {
+    if intfs.is_empty() {
+        return "none".into();
+    }
+    intfs
+        .iter()
+        .map(|i| {
+            let n = if i.name.is_empty() {
+                String::new()
+            } else {
+                format!(" {}", i.name)
+            };
+            format!(
+                "{}: {:02X}/{:02X}/{:02X}{n}",
+                i.number, i.class, i.subclass, i.protocol
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// A Canon on USB without a still-image interface: what to tell the person.
+pub fn other_mode_text(intfs: &[Intf]) -> String {
+    let phone = intfs
+        .iter()
+        .any(|i| i.name.to_lowercase().contains("iap") || (i.class == 0xFF && i.subclass == 0xF0));
+    let webcam = intfs.iter().any(|i| i.class == 0x0E || i.class == 0x01);
+    let what = if phone {
+        "its smartphone connection (no camera/PTP interface)"
+    } else if webcam {
+        "webcam mode (no camera/PTP interface)"
+    } else {
+        "another USB mode (no camera/PTP interface)"
+    };
+    format!(
+        "the Canon is connected over USB in {what}; on the camera set the USB connection to Computer (EOS Utility), not smartphone or webcam, then unplug and plug it in again [interfaces: {}]",
+        describe_interfaces(intfs)
+    )
+}
+
+/// The camera's still-image (PTP) interface number.
+fn still_interface(d: &nusb::DeviceInfo) -> Option<u8> {
+    pick_still(&interfaces_of(d))
+}
+
+/// Logged when it changes (asked every few seconds while no camera connects).
+fn log_layout(text: String) {
+    use std::sync::Mutex;
+    static LAST: Mutex<Option<String>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap();
+    if last.as_deref() != Some(text.as_str()) {
+        log::info!("{text}");
+        *last = Some(text);
+    }
+}
+
+/// Windows: the driver on the camera's still-image interface. A composite camera (the R50, for
+/// one) has "usbccgp" on the device itself and a driver of its own on each interface (child node
+/// ...&MI_00): that one is what counts.
 fn driver_of(d: &nusb::DeviceInfo) -> String {
     #[cfg(windows)]
     {
-        d.driver().unwrap_or("").to_owned()
+        let parent = d.driver().unwrap_or("");
+        if !parent.eq_ignore_ascii_case("usbccgp") {
+            return parent.to_owned();
+        }
+        let children = cm::children(d.instance_id());
+        let Some(iface) = still_interface(d) else {
+            return parent.to_owned();
+        };
+        let drv = interface_driver(parent, &children, iface);
+        log::debug!(
+            "USB: composite camera, interfaces {children:?}: still-image interface on {drv:?}"
+        );
+        drv
     }
     #[cfg(not(windows))]
     {
@@ -93,13 +196,130 @@ fn driver_of(d: &nusb::DeviceInfo) -> String {
     }
 }
 
-/// Windows: true when this driver lets Obscura use the camera over USB directly.
-/// (usbccgp: a composite device, whose interfaces have drivers of their own: tried, and refused at
-/// the claim if the camera's interface is not on WinUSB.)
+/// Which driver serves interface `iface` of a device whose own driver is `parent`. `children`:
+/// (instance id, driver) of a composite device's interface nodes ("USB\VID_04A9&PID_330D&MI_00\...").
+/// Like Windows' composite driver: the node with the highest interface number not above `iface`
+/// (one node can stand for several associated interfaces). "" when unknown.
+pub fn interface_driver(parent: &str, children: &[(String, String)], iface: u8) -> String {
+    if !parent.eq_ignore_ascii_case("usbccgp") {
+        return parent.to_owned();
+    }
+    let nodes: Vec<(u8, &String)> = children
+        .iter()
+        .filter_map(|(id, drv)| {
+            let up = id.to_ascii_uppercase();
+            let at = up.find("&MI_")?;
+            let n = u8::from_str_radix(up.get(at + 4..at + 6)?, 16).ok()?;
+            Some((n, drv))
+        })
+        .collect();
+    // the node of exactly this interface, else (associated interfaces share one) the highest one
+    // below it; none at all: Windows made no device for it
+    let exact = nodes.iter().find(|(n, _)| *n == iface).copied();
+    let below = || {
+        nodes
+            .iter()
+            .filter(|(n, _)| *n < iface)
+            .max_by_key(|(n, _)| *n)
+            .copied()
+    };
+    if !nodes.is_empty() && exact.is_none() && below().is_none() {
+        return MISSING.to_owned();
+    }
+    exact
+        .or_else(below)
+        // (an interface node without any driver: said as such, not as "unknown")
+        .map(|(_, d)| {
+            if d.is_empty() {
+                NO_DRIVER.to_owned()
+            } else {
+                d.clone()
+            }
+        })
+        .unwrap_or_default()
+}
+
+/// What `interface_driver` says for an interface Windows has no driver on.
+pub const NO_DRIVER: &str = "(none)";
+/// ... and for one Windows made no device (node) for at all.
+pub const MISSING: &str = "(missing)";
+
+#[cfg(windows)]
+mod cm {
+    //! Configuration Manager: the interface nodes under a composite USB device.
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::Devices::DeviceAndDriverInstallation::{
+        CM_Get_Child, CM_Get_DevNode_PropertyW, CM_Get_Device_IDW, CM_Get_Sibling,
+        CM_Locate_DevNodeW, CM_LOCATE_DEVNODE_NORMAL, CR_SUCCESS,
+    };
+    use windows::Win32::Devices::Properties::{DEVPKEY_Device_Service, DEVPROPTYPE};
+
+    fn id_of(dev: u32) -> String {
+        let mut buf = [0u16; 400];
+        if unsafe { CM_Get_Device_IDW(dev, &mut buf, 0) } != CR_SUCCESS {
+            return String::new();
+        }
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        String::from_utf16_lossy(&buf[..end])
+    }
+
+    fn service_of(dev: u32) -> String {
+        let mut kind = DEVPROPTYPE::default();
+        let mut buf = [0u8; 512];
+        let mut size = buf.len() as u32;
+        let r = unsafe {
+            CM_Get_DevNode_PropertyW(
+                dev,
+                &DEVPKEY_Device_Service,
+                &mut kind,
+                Some(buf.as_mut_ptr()),
+                &mut size,
+                0,
+            )
+        };
+        if r != CR_SUCCESS {
+            return String::new();
+        }
+        let wide: Vec<u16> = buf[..(size as usize).min(buf.len())]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .take_while(|&c| c != 0)
+            .collect();
+        String::from_utf16_lossy(&wide)
+    }
+
+    /// (instance id, driver) of each child node of the device with this instance id.
+    pub fn children(instance_id: &OsStr) -> Vec<(String, String)> {
+        let wide: Vec<u16> = instance_id.encode_wide().chain(Some(0)).collect();
+        let mut dev = 0u32;
+        if unsafe { CM_Locate_DevNodeW(&mut dev, PCWSTR(wide.as_ptr()), CM_LOCATE_DEVNODE_NORMAL) }
+            != CR_SUCCESS
+        {
+            return vec![];
+        }
+        let mut out = Vec::new();
+        let mut child = 0u32;
+        if unsafe { CM_Get_Child(&mut child, dev, 0) } != CR_SUCCESS {
+            return out;
+        }
+        loop {
+            out.push((id_of(child), service_of(child)));
+            let mut next = 0u32;
+            if unsafe { CM_Get_Sibling(&mut next, child, 0) } != CR_SUCCESS || out.len() > 32 {
+                break;
+            }
+            child = next;
+        }
+        out
+    }
+}
+
+/// Windows: true when this driver (on the camera's still-image interface, see `driver_of`) lets
+/// Obscura use the camera over USB directly. ("usbccgp" is the composite parent, never this.)
 pub fn usable_driver(driver: &str) -> bool {
-    driver.is_empty()
-        || driver.eq_ignore_ascii_case("winusb")
-        || driver.eq_ignore_ascii_case("usbccgp")
+    driver.is_empty() || driver.eq_ignore_ascii_case("winusb")
 }
 
 fn location_of(d: &nusb::DeviceInfo) -> String {
@@ -131,18 +351,38 @@ impl UsbTransport {
         let devices = nusb::list_devices()
             .wait()
             .map_err(|e| Error::Usb(e.to_string()))?;
-        let info = devices
-            .filter(|d| d.vendor_id() == CANON_VID && d.interfaces().any(|i| i.class() == 6))
+        let canons: Vec<_> = devices.filter(|d| d.vendor_id() == CANON_VID).collect();
+        let info = canons
+            .iter()
+            .filter(|d| still_interface(d).is_some())
             .find(|d| serial.is_none_or(|s| s.is_empty() || d.serial_number() == Some(s)))
-            .ok_or_else(|| Error::NotFound("no Canon camera on USB (is it switched on?)".into()))?;
-        let iface_no = info
-            .interfaces()
-            .find(|i| i.class() == 6)
-            .map(|i| i.interface_number())
-            .unwrap_or(0);
+            .cloned();
+        let Some(info) = info else {
+            // a Canon that is plugged in but shows no camera interface: say so (smartphone /
+            // webcam USB mode), never try one of its other interfaces
+            if let Some(d) = canons.first() {
+                let text = other_mode_text(&interfaces_of(d));
+                log_layout(format!("USB: Canon {:04x}: {text}", d.product_id()));
+                return Err(Error::NotFound(text));
+            }
+            return Err(Error::NotFound(
+                "no Canon camera on USB (is it switched on?)".into(),
+            ));
+        };
+        let iface_no = still_interface(&info).unwrap_or(0);
         // Windows: on any other driver than WinUSB the camera can't be opened here at all (Windows'
         // own camera driver is the other transport, wpd.rs). Say which driver it is, plainly.
         let driver = driver_of(&info);
+        log_layout(format!(
+            "USB: Canon {:04x}, interfaces {}; still-image interface {iface_no}{}",
+            info.product_id(),
+            describe_interfaces(&interfaces_of(&info)),
+            if driver.is_empty() {
+                String::new()
+            } else {
+                format!(", driver {driver}")
+            }
+        ));
         if !usable_driver(&driver) {
             return Err(Error::WrongDriver(driver));
         }
@@ -168,9 +408,18 @@ impl UsbTransport {
         });
         let iface = iface.map_err(|e| {
             log::warn!("USB: claiming interface {iface_no} failed: {e}");
+            // (Unsupported: the interface is on another driver; NotFound: the composite device
+            // has no usable node for it, e.g. no driver at all)
             #[cfg(windows)]
-            if e.kind() == nusb::ErrorKind::Unsupported {
-                return Error::WrongDriver(driver.clone());
+            if matches!(
+                e.kind(),
+                nusb::ErrorKind::Unsupported | nusb::ErrorKind::NotFound
+            ) {
+                return Error::WrongDriver(if driver.is_empty() {
+                    NO_DRIVER.to_owned()
+                } else {
+                    driver.clone()
+                });
             }
             usb_open_error(e)
         })?;
@@ -558,7 +807,9 @@ fn map_err(e: TransferError, what: &'static str) -> Error {
 fn usb_open_error(e: nusb::Error) -> Error {
     let msg = e.to_string();
     #[cfg(windows)]
-    let msg = format!("{msg} (the camera needs the WinUSB driver for this way in)");
+    let msg = format!(
+        "{msg} (this way in needs the WinUSB driver on the camera's still-image interface)"
+    );
     #[cfg(target_os = "linux")]
     let msg = format!("{msg}. Check the udev rule (see README) or close other camera apps");
     #[cfg(target_os = "macos")]
@@ -578,6 +829,121 @@ mod tests {
         b[6..8].copy_from_slice(&0x2001u16.to_le_bytes());
         b[8..12].copy_from_slice(&7u32.to_le_bytes());
         assert_eq!(header(&b), (16, TYPE_RESPONSE, 0x2001, 7));
+    }
+
+    #[test]
+    fn composite_camera_driver_is_the_interface_one() {
+        // an R50-style composite: usbccgp on the device, the still-image function as MI_00
+        let kids = |d0: &str| {
+            vec![
+                (
+                    r"USB\VID_04A9&PID_330D&MI_00\6&2A1B&0&0000".to_owned(),
+                    d0.to_owned(),
+                ),
+                (
+                    r"USB\VID_04A9&PID_330D&MI_02\6&2A1B&0&0002".to_owned(),
+                    "usbvideo".to_owned(),
+                ),
+            ]
+        };
+        assert_eq!(
+            interface_driver("usbccgp", &kids("WUDFWpdMtp"), 0),
+            "WUDFWpdMtp"
+        );
+        assert_eq!(interface_driver("USBCCGP", &kids("WinUSB"), 0), "WinUSB");
+        assert!(usable_driver(&interface_driver(
+            "usbccgp",
+            &kids("WinUSB"),
+            0
+        )));
+        assert!(!usable_driver(&interface_driver(
+            "usbccgp",
+            &kids("WUDFWpdMtp"),
+            0
+        )));
+        assert!(!usable_driver(&interface_driver(
+            "usbccgp",
+            &kids("libusbK"),
+            0
+        )));
+        // interface 1 belongs to the node of interface 0 (associated interfaces)
+        assert_eq!(interface_driver("usbccgp", &kids("WinUSB"), 1), "WinUSB");
+        assert_eq!(interface_driver("usbccgp", &kids("WinUSB"), 2), "usbvideo");
+        // the parent alone is never "usable"
+        assert!(!usable_driver("usbccgp"));
+        assert_eq!(interface_driver("usbccgp", &[], 0), "");
+        // the still-image interface without a driver
+        assert_eq!(interface_driver("usbccgp", &kids(""), 0), NO_DRIVER);
+        assert!(!usable_driver(NO_DRIVER));
+        // a single-interface camera (the R100): the device's own driver
+        assert_eq!(interface_driver("WinUSB", &[], 0), "WinUSB");
+        assert_eq!(interface_driver("WUDFWpdMtp", &[], 0), "WUDFWpdMtp");
+    }
+
+    fn intf(number: u8, class: u8, subclass: u8, protocol: u8, name: &str) -> Intf {
+        Intf {
+            number,
+            class,
+            subclass,
+            protocol,
+            name: name.into(),
+        }
+    }
+
+    #[test]
+    fn still_image_interface_by_descriptor() {
+        // R100: PTP alone
+        assert_eq!(pick_still(&[intf(0, 6, 1, 1, "")]), Some(0));
+        // a composite with webcam (UVC) and audio (UAC) first, PTP at 3
+        let r50 = [
+            intf(0, 0x0E, 1, 0, "Video Control"),
+            intf(1, 0x0E, 2, 0, "Video Streaming"),
+            intf(2, 0x01, 1, 0, "Audio"),
+            intf(3, 6, 1, 1, ""),
+        ];
+        assert_eq!(pick_still(&r50), Some(3));
+        // an odd still-image interface is still taken, but 06/01/01 first
+        assert_eq!(
+            pick_still(&[intf(0, 6, 0, 0, ""), intf(1, 6, 1, 1, "")]),
+            Some(1)
+        );
+        assert_eq!(pick_still(&[intf(2, 6, 0, 0, "")]), Some(2));
+    }
+
+    #[test]
+    fn smartphone_usb_mode_is_told() {
+        // what the R50 showed: only Apple's iAP interface (FF/F0/00), no PTP
+        let phone = [intf(1, 0xFF, 0xF0, 0, "iAP Interface")];
+        assert_eq!(pick_still(&phone), None);
+        let t = other_mode_text(&phone);
+        assert!(t.contains("smartphone"), "{t}");
+        assert!(t.contains("Computer"), "{t}");
+        assert!(t.contains("1: FF/F0/00 iAP Interface"), "{t}");
+        let cam = [intf(0, 0x0E, 1, 0, ""), intf(1, 0x0E, 2, 0, "")];
+        assert!(other_mode_text(&cam).contains("webcam"));
+    }
+
+    #[test]
+    fn interface_node_missing_on_windows() {
+        // Windows made only the MI_01 node (the smartphone function); PTP would be interface 0
+        let kids = vec![(
+            r"USB\VID_04A9&PID_330D&MI_01\6&1&0&0001".to_owned(),
+            "WinUSB".to_owned(),
+        )];
+        assert_eq!(interface_driver("usbccgp", &kids, 0), MISSING);
+        assert!(!usable_driver(MISSING));
+        // exact node wins over a lower one
+        let kids2 = vec![
+            (
+                r"USB\VID_04A9&PID_330D&MI_00\a".to_owned(),
+                "usbvideo".to_owned(),
+            ),
+            (
+                r"USB\VID_04A9&PID_330D&MI_03\b".to_owned(),
+                "WinUSB".to_owned(),
+            ),
+        ];
+        assert_eq!(interface_driver("usbccgp", &kids2, 3), "WinUSB");
     }
 
     #[test]
