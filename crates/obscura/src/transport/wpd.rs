@@ -1,7 +1,7 @@
 //! Windows: PTP through the built-in camera driver (Windows Portable Devices).
 //!
-//! Windows binds Canon cameras to its own MTP/PTP driver. Instead of swapping
-//! that driver for WinUSB, this transport sends Canon's vendor operations
+//! Windows binds Canon cameras to its own MTP/PTP driver. Without any driver
+//! swap, this transport sends Canon's vendor operations
 //! through the driver's "MTP extension" commands, so the camera works the
 //! moment it is plugged in. The driver owns the PTP session.
 
@@ -71,7 +71,7 @@ pub fn list_all() -> Result<Vec<WpdCameraInfo>> {
         let mgr: IPortableDeviceManager =
             CoCreateInstance(&PortableDeviceManager, None, CLSCTX_INPROC_SERVER).map_err(werr)?;
         // The device list is made once per program and kept: without this, a camera that came
-        // back to Windows' driver after Obscura started (from WinUSB, after a replug) is never
+        // plugged in after Obscura started (or moved back to Windows' driver) is never
         // seen again until Obscura restarts.
         if let Err(e) = mgr.RefreshDeviceList() {
             log::debug!("Windows Portable Devices: RefreshDeviceList: {e}");
@@ -148,7 +148,7 @@ impl WpdTransport {
     pub fn open(filter: Option<&str>) -> Result<WpdTransport> {
         let all = list_all()?;
         let cams: Vec<_> = all.iter().filter(|c| is_canon(c)).collect();
-        // (the serial filter is for WinUSB; a Windows device id spells it its own way: any case)
+        // (a Windows device id spells the serial its own way: any case)
         let cam = cams
             .iter()
             .find(|c| {
