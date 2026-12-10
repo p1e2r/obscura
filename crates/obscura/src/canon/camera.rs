@@ -128,19 +128,13 @@ pub struct Camera {
 }
 
 impl Camera {
-    /// Connect over USB (first Canon found, or the given serial number).
+    /// Connect over USB (first Canon found, or the given serial number). On Windows always through
+    /// Windows' own camera driver (WPD): no driver swap.
     #[cfg(feature = "usb")]
     pub fn open_usb(serial: Option<&str>, opts: Options) -> Result<Camera> {
-        // Windows: go through the stock camera driver first (no driver swap needed),
-        // then fall back to WinUSB for cameras switched to it with Zadig.
         #[cfg(windows)]
-        {
-            match crate::transport::wpd::WpdTransport::open(serial) {
-                Ok(t) => return Camera::open(Box::new(t), opts),
-                Err(Error::NotFound(_)) => {}
-                Err(e) => log::warn!("{e}; trying WinUSB"),
-            }
-        }
+        let t = crate::transport::wpd::WpdTransport::open(serial)?;
+        #[cfg(not(windows))]
         let t = crate::transport::usb::UsbTransport::open(serial)?;
         Camera::open(Box::new(t), opts)
     }

@@ -11,7 +11,6 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod config;
-mod driver;
 mod gui;
 mod http;
 mod logger;
@@ -50,6 +49,7 @@ fn main() {
             }),
             Err(e) => eprintln!("{e}"),
         }
+        #[cfg(not(windows))]
         match obscura::list_usb() {
             Ok(l) if l.is_empty() => println!("No Canon camera found on USB."),
             Ok(l) => l.iter().for_each(|c| {

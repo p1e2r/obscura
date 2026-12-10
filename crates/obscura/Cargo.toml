@@ -8,7 +8,7 @@ repository.workspace = true
 
 [features]
 default = ["usb", "sim"]
-# USB transport through nusb (Linux, macOS, and Windows with the WinUSB driver)
+# USB: through nusb on Linux and macOS; on Windows always through Windows' own camera driver (WPD)
 usb = ["dep:nusb"]
 # Built-in simulated camera, for development without hardware
 sim = ["dep:jpeg-encoder"]
@@ -17,11 +17,13 @@ sim = ["dep:jpeg-encoder"]
 log = "0.4"
 thiserror = "2"
 serde = { version = "1", features = ["derive"] }
-nusb = { version = "0.2", optional = true }
 jpeg-encoder = { version = "0.7", optional = true }
 
 [dev-dependencies]
 env_logger = "0.11"
+
+[target.'cfg(not(windows))'.dependencies]
+nusb = { version = "0.2", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [

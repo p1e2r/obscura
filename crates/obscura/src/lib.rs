@@ -38,8 +38,8 @@ pub fn host_name() -> String {
         .unwrap_or_else(|| "obscura".into())
 }
 
-/// Cameras currently visible on USB.
-#[cfg(feature = "usb")]
+/// Cameras currently visible on USB (Linux, macOS; on Windows see `transport::wpd::list`).
+#[cfg(all(feature = "usb", not(windows)))]
 pub fn list_usb() -> Result<Vec<transport::usb::UsbCameraInfo>> {
     transport::usb::list()
 }

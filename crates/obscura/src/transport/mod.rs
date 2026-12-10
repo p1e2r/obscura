@@ -9,7 +9,7 @@ use crate::ptp::Response;
 pub mod ptpip;
 #[cfg(feature = "sim")]
 pub mod sim;
-#[cfg(feature = "usb")]
+#[cfg(all(feature = "usb", not(windows)))]
 pub mod usb;
 #[cfg(windows)]
 pub mod wpd;

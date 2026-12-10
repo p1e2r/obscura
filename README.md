@@ -52,7 +52,7 @@ obscurad --shoot a.jpg   take one photo and exit
 Settings live in `config.json` (Windows `%APPDATA%\obscura`, macOS `~/Library/Application Support/obscura`, Linux `~/.config/obscura`) and can be changed in the window.
 
 ### Windows
-Nothing to install. Close EOS Utility, digiCamControl and the Photos import dialog first; only one program can control the camera. If you previously switched the camera to WinUSB with Zadig, that works too.
+Nothing to install. Close EOS Utility, digiCamControl and the Photos import dialog first; only one program can control the camera. Obscura on Windows only uses Windows' own camera driver (WPD). If the camera was ever switched to WinUSB, libusbK or libusb0 (Zadig, or an older Obscura setup), give it back to Windows' driver: Device Manager → the camera → Uninstall device, tick "Delete the driver software", then unplug and plug it in again.
 
 ### macOS
 macOS starts its own camera daemon when a camera is plugged in; Obscura stops it automatically. Quit Image Capture, Photos and EOS Utility.
@@ -63,34 +63,10 @@ Install `packaging/60-obscura-canon.rules` to `/etc/udev/rules.d/` so you don't 
 ### Wi-Fi (experimental)
 On the R100: **Wireless features → Wi-Fi/Bluetooth connection → Remote control (EOS Utility)**, join the same network as the computer, and note the camera's IP address. Put the IP in the window (Connection → Wi-Fi) or run `obscurad --wifi <ip>`. The first time, confirm the pairing on the camera. USB is faster and more reliable for unattended use.
 
-## Faster live view on Windows (WinUSB)
+## Live view on Windows
 
-Out of the box Windows hands the camera to its own camera driver (WPD), and Obscura talks to it through
-that. It works, but every live view frame goes through several driver round trips, so live view lags.
-With the WinUSB driver Obscura talks to the camera directly.
-
-`packaging/windows/camera-driver.ps1` does the swap and sets it up to keep working:
-
-- `camera-driver.ps1 setup`, run once as administrator (an app's installer can do this on install
-  and update): copies itself and `wdi-simple.exe` to `%ProgramData%\ObscuraDriver`, registers the
-  **Obscura camera driver** scheduled task (runs as SYSTEM, any user may start it) and switches a
-  plugged-in camera.
-- Obscura starts that task by itself whenever it finds the camera on Windows' driver (plugged in later,
-  other USB port, after a Windows update).
-- If Obscura can't open the camera on WinUSB for a minute and a half, it asks the task to give the
-  camera back to Windows' driver and stops asking for WinUSB on that PC
-  (`%ProgramData%\ObscuraDriver\request\keep-windows-driver.txt`; delete it to try again).
-- `camera-driver.ps1 install` (as administrator, by hand, e.g. from an app's settings) does
-  what Zadig does for the camera and also sets the task up again; it reports the outcome in
-  `%ProgramData%\ObscuraDriver\last-result.json` (with `-RunId`).
-- `camera-driver.ps1 restore -Keep` (as administrator) gives the camera back to Windows' driver by hand
-  (also a WinUSB/libusbK driver Zadig installed for it) and keeps it there; `allow` lets WinUSB be tried
-  again. `status` (any user) prints what the camera and the setup look like, as JSON.
-  Set `"usb_driver": "windows"` in Obscura's config to never swap.
-
-After the swap, Windows Photos, EOS Utility and EOS Webcam Utility no longer see the camera.
-`wdi-simple.exe` is libwdi's command line tool (LGPL-3.0, github.com/pbatard/libwdi), built with
-`build-wdi-simple.sh` and `libwdi-no-coinstallers.patch` (Windows' built-in WinUSB, no Windows 7 files).
+Windows hands the camera to its own camera driver (WPD), and Obscura talks to it through that: no
+driver to install or swap.
 The status shows `live_view_read_ms`: how long one live view frame takes to come off the camera link.
 
 ## Apps built for digiCamControl

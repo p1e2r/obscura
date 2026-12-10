@@ -140,7 +140,7 @@ pub struct Status {
     pub live_view: bool,
     pub live_view_fps: f32,
     /// How long the camera link takes to hand over one live view frame (ms, average of the last
-    /// frames): high on Windows' own driver, low on WinUSB.
+    /// frames): high on Windows' own camera driver.
     pub live_view_read_ms: f32,
     pub frames: u64,
     pub captures: u64,
@@ -345,13 +345,10 @@ pub fn start(cfg: Config) -> Arc<Shared> {
                 cam: None,
                 frame_no: 0,
                 fps_window: VecDeque::new(),
-                #[allow(clippy::default_constructed_unit_structs)] // (not a unit struct on Windows)
-                driver: crate::driver::Driver::default(),
                 read_ms: 0.0,
                 lv_errors: 0,
                 lv_retry_at: None,
                 lv_empty_since: None,
-                connected_at: Instant::now(),
             }
             .run(rx)
         })
@@ -365,7 +362,6 @@ struct Service {
     cam: Option<Camera>,
     frame_no: u64,
     fps_window: VecDeque<Instant>,
-    driver: crate::driver::Driver,
     read_ms: f32,
     /// live view calls that failed in a row (camera in a menu, playback ...): retried slower and
     /// slower, and the camera is reconnected if it keeps failing
@@ -373,7 +369,6 @@ struct Service {
     lv_retry_at: Option<Instant>,
     /// since when the camera has had no new live view frame ("not ready") in a row
     lv_empty_since: Option<Instant>,
-    connected_at: Instant,
 }
 
 /// Live view failing this many times in a row (with the growing pauses: about half a minute)
@@ -542,7 +537,6 @@ impl Service {
         }
         self.shared.status.lock().unwrap().last_error = format!("live view: {e}");
         if n >= LV_ERRORS_RECONNECT {
-            // (not counted as the camera dropping off the USB driver: see Driver::lost)
             log::warn!("live view keeps failing; reconnecting the camera");
             self.lv_ok();
             if let Some(cam) = self.cam.take() {
@@ -603,23 +597,14 @@ impl Service {
                     s.connected_since = Some(now_unix());
                     s.last_error.clear();
                 }
-                let link = cam.link_description();
                 self.cam = Some(cam);
-                self.connected_at = Instant::now();
                 self.lv_ok();
                 self.refresh_status();
-                if self.cfg.connection != Connection::Simulator {
-                    self.driver
-                        .connected(&link, self.cfg.usb_driver != "windows");
-                }
             }
             Err(e) => {
                 let quiet = matches!(e, Error::NotFound(_));
                 if !quiet {
                     log::warn!("connect failed: {e}");
-                    if matches!(self.cfg.connection, Connection::Usb | Connection::Auto) {
-                        self.driver.open_failed(&e);
-                    }
                 }
                 self.set_state(State::Searching, &e.to_string());
             }
@@ -650,12 +635,7 @@ impl Service {
     fn on_error(&mut self, e: Error) {
         if e.is_fatal() {
             log::error!("camera lost: {e}");
-            if let Some(cam) = self.cam.take() {
-                if self.cfg.connection != Connection::Simulator {
-                    self.driver
-                        .lost(&cam.link_description(), self.connected_at.elapsed());
-                }
-            }
+            self.cam = None;
             *self.shared.frame.lock().unwrap() = None;
             self.set_state(
                 State::Searching,

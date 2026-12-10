@@ -83,7 +83,7 @@ Not done (only the R100 and R50 are needed so far). USB ids already found in lib
 | EOS R8 | 04A9:330C |
 | EOS R1 | 04A9:3313 |
 | EOS R5 Mark II | 04A9:3314 |
-| EOS R50 V | 04A9:3320 (already in the driver script's list) |
+| EOS R50 V | 04A9:3320 |
 | EOS R6 Mark III | 04A9:3323 |
 | EOS Ra | not found |
 
