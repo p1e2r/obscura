@@ -69,6 +69,13 @@ Windows hands the camera to its own camera driver (WPD), and Obscura talks to it
 driver to install or swap.
 The status shows `live_view_read_ms`: how long one live view frame takes to come off the camera link.
 
+Since 0.3.0 Obscura uses the driver the fast way when the driver passes Canon's operations
+through (it says so in the log: `camera path: wpd-ptp fast`), and the 0.2 way otherwise
+(`camera path: wpd classic`). `OBSCURA_WPD_PTP=0` forces the old way, for comparing; see
+[docs/windows-fast-path.md](docs/windows-fast-path.md). Clients that show live view do best with
+the `/api/liveview.mjpg` stream (one request for all frames); `/api/liveview.jpg?after=<n>` keeps
+working.
+
 ## Apps built for digiCamControl
 
 An app that drives a Canon camera through digiCamControl works as-is:

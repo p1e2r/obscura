@@ -346,6 +346,7 @@ pub fn start(cfg: Config) -> Arc<Shared> {
                 frame_no: 0,
                 fps_window: VecDeque::new(),
                 read_ms: 0.0,
+                lv_logged: None,
                 lv_errors: 0,
                 lv_retry_at: None,
                 lv_empty_since: None,
@@ -369,6 +370,8 @@ struct Service {
     lv_retry_at: Option<Instant>,
     /// since when the camera has had no new live view frame ("not ready") in a row
     lv_empty_since: Option<Instant>,
+    /// when live view speed was last written to the log
+    lv_logged: Option<Instant>,
 }
 
 /// Live view failing this many times in a row (with the growing pauses: about half a minute)
@@ -496,6 +499,7 @@ impl Service {
                         if cam.is_live_view() && idle_lv {
                             log::info!("nobody is watching live view; turning it off");
                             let _ = cam.stop_live_view();
+                            self.lv_logged = None;
                             // (an old frame must not be shown as live when a viewer comes back)
                             *self.shared.frame.lock().unwrap() = None;
                         }
@@ -810,9 +814,33 @@ impl Service {
         {
             self.fps_window.pop_front();
         }
+        let fps = self.fps_window.len() as f32 / 2.0;
+        // live view speed in the log every 10 s while it runs (to compare camera paths)
+        if self
+            .lv_logged
+            .is_none_or(|t| t.elapsed() > Duration::from_secs(10))
+        {
+            if self.lv_logged.is_some() {
+                log::info!(
+                    "live view: {fps:.1} fps, {:.1} ms per camera read, {} KB frames ({})",
+                    self.read_ms,
+                    self.shared
+                        .frame
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .map_or(0, |f| f.1.len() / 1024),
+                    self.cam
+                        .as_ref()
+                        .map(|c| c.link_description())
+                        .unwrap_or_default()
+                );
+            }
+            self.lv_logged = Some(now);
+        }
         let mut s = self.shared.status.lock().unwrap();
         s.frames += 1;
-        s.live_view_fps = self.fps_window.len() as f32 / 2.0;
+        s.live_view_fps = fps;
         s.live_view_read_ms = (self.read_ms * 10.0).round() / 10.0;
     }
 
