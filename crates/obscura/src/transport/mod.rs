@@ -13,6 +13,7 @@ pub mod sim;
 pub mod usb;
 #[cfg(windows)]
 pub mod wpd;
+pub mod wpd_ptp;
 
 /// Direction of the optional data phase of a transaction.
 #[derive(Debug, Clone, Copy)]
@@ -54,6 +55,16 @@ pub trait Transport: Send {
     /// opened the PTP session, so we must not open or close it ourselves.
     fn owns_session(&self) -> bool {
         false
+    }
+
+    /// Bytes per GetPartialObject when a photo is downloaded.
+    fn download_chunk(&self) -> u32 {
+        1 << 20
+    }
+
+    /// Pause between GetEvent polls while a photo is awaited: first and longest, in ms.
+    fn event_poll_ms(&self) -> (u64, u64) {
+        (20, 100)
     }
 }
 

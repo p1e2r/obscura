@@ -763,7 +763,11 @@ impl Camera {
         }
 
         let manual_focus = self.prop_u32(code::FOCUS_MODE) == Some(3);
+        let t_prep = started.elapsed();
+        let t_rel = Instant::now();
         self.release(!manual_focus)?;
+        let t_release = t_rel.elapsed();
+        let t_wait = Instant::now();
         let exposure = self.exposure_time();
         let wait = Duration::from_millis(if manual_focus { 6000 } else { 3000 }) + exposure;
         let mut got = self.wait_for_object(wait)?;
@@ -787,6 +791,8 @@ impl Camera {
             .get(&code::IMAGE_FORMAT)
             .and_then(|p| props::parse_quality(&p.raw))
             .map_or(2, |q| q.0.len());
+        let t_photo = t_wait.elapsed();
+        let t_more = Instant::now();
         let mut objs = vec![first];
         objs.extend(self.pending.drain(..));
         let t1 = Instant::now();
@@ -799,8 +805,11 @@ impl Camera {
             std::thread::sleep(Duration::from_millis(30));
         }
 
+        let t_second = t_more.elapsed();
+        let t_dl = Instant::now();
         let mut jpeg: Option<(PendingObject, Vec<u8>)> = None;
         let mut raw: Option<(PendingObject, Vec<u8>)> = None;
+        let mut downloaded = 0usize;
         let mut objs = objs.into_iter();
         while let Some(o) = objs.next() {
             let data = match self.download(&o) {
@@ -814,12 +823,14 @@ impl Camera {
                     return Err(e);
                 }
             };
+            downloaded += data.len();
             if o.format == FORMAT_JPEG || data.starts_with(&[0xFF, 0xD8]) {
                 jpeg = Some((o, data));
             } else if raw.is_none() {
                 raw = Some((o, data));
             }
         }
+        let t_download = t_dl.elapsed();
         let mut raw_data = None;
         let (o, data) = match (jpeg, raw) {
             (Some(j), r) => {
@@ -850,6 +861,17 @@ impl Camera {
             "captured {name}: {width}x{height}, {} KB in {:?}",
             data.len() / 1024,
             started.elapsed()
+        );
+        log::info!(
+            "capture timing: prepare {} ms, release {} ms, wait for photo {} ms, second file {} ms, download {} KB in {} ms ({:.1} MB/s), total {} ms",
+            t_prep.as_millis(),
+            t_release.as_millis(),
+            t_photo.as_millis(),
+            t_second.as_millis(),
+            downloaded / 1024,
+            t_download.as_millis(),
+            downloaded as f64 / 1_048_576.0 / t_download.as_secs_f64().max(0.001),
+            started.elapsed().as_millis()
         );
         Ok(Photo {
             data,
@@ -908,7 +930,8 @@ impl Camera {
 
     fn wait_for_object(&mut self, timeout: Duration) -> Result<Option<PendingObject>> {
         let start = Instant::now();
-        let mut delay = 20u64;
+        let (first, longest) = self.t.event_poll_ms();
+        let mut delay = first;
         loop {
             self.poll_events()?;
             if let Some(o) = self.pending.pop_front() {
@@ -918,7 +941,7 @@ impl Camera {
                 return Ok(None);
             }
             std::thread::sleep(Duration::from_millis(delay));
-            delay = (delay + 10).min(100);
+            delay = (delay + first.max(5)).min(longest);
         }
     }
 
@@ -962,23 +985,39 @@ impl Camera {
             None
         };
         let mut data = Vec::with_capacity(size as usize);
+        let mut chunk = self.t.download_chunk().max(64 << 10);
         match partial {
             Some(opc) => loop {
                 let off = data.len() as u32;
                 let want = if size > 0 {
-                    (size as u32).saturating_sub(off).min(DOWNLOAD_CHUNK)
+                    (size as u32).saturating_sub(off).min(chunk)
                 } else {
-                    DOWNLOAD_CHUNK
+                    chunk
                 };
                 if size > 0 && want == 0 {
                     break;
                 }
                 let r = self
                     .t
-                    .transaction(opc, &[o.handle, off, want], DataPhase::In, T_LONG)?
-                    .check("GetPartialObject")?;
+                    .transaction(opc, &[o.handle, off, want], DataPhase::In, T_LONG)?;
+                if !r.ok() && chunk > DOWNLOAD_CHUNK && r.code != rc::DEVICE_BUSY {
+                    // a camera that wants smaller pieces: the classic 1 MB ones
+                    log::warn!(
+                        "GetPartialObject of {} KB refused (0x{:04X}); downloading in 1 MB pieces",
+                        want / 1024,
+                        r.code
+                    );
+                    chunk = DOWNLOAD_CHUNK;
+                    continue;
+                }
+                let r = r.check("GetPartialObject")?;
                 let n = r.data.len();
-                data.extend_from_slice(&r.data);
+                if data.is_empty() {
+                    // (the whole file in one piece: no copy)
+                    data = r.data;
+                } else {
+                    data.extend_from_slice(&r.data);
+                }
                 if n < want as usize || n == 0 {
                     break;
                 }
@@ -1065,7 +1104,7 @@ impl Camera {
                 });
             }
         }
-        Ok(extract_lv_jpeg(&r.data))
+        Ok(take_lv_jpeg(r.data))
     }
 
     /// Zoom live view: 1 (fit), 5 or 10.
@@ -1102,6 +1141,27 @@ impl Camera {
         }
         Ok(())
     }
+}
+
+/// [`extract_lv_jpeg`] on a block we own: the JPEG is moved to the front, not copied out.
+pub fn take_lv_jpeg(mut d: Vec<u8>) -> Option<Vec<u8>> {
+    let mut o = 0;
+    while o + 8 <= d.len() {
+        let len = ptp::u32_at(&d, o) as usize;
+        let ty = ptp::u32_at(&d, o + 4);
+        if len < 8 || o + len > d.len() {
+            break;
+        }
+        if matches!(ty, 1 | 11) {
+            d.truncate(o + len);
+            d.drain(..o + 8);
+            return Some(d);
+        }
+        o += len;
+    }
+    let start = d.windows(2).position(|w| w == [0xFF, 0xD8])?;
+    d.drain(..start);
+    Some(d)
 }
 
 /// Pull the JPEG out of a GetViewFinderData block (records of u32 len, u32 type, data).
