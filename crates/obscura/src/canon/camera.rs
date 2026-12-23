@@ -17,6 +17,12 @@ const T_LONG: Duration = Duration::from_secs(20);
 const T_FIRST: Duration = Duration::from_secs(10);
 const DOWNLOAD_CHUNK: u32 = 1 << 20;
 const FORMAT_JPEG: u16 = 0x3801;
+/// How long a camera that says "busy" is asked again: the shutter press (still writing the photo
+/// before), and one piece of a photo that is being fetched.
+const BUSY_RELEASE: Duration = Duration::from_millis(2500);
+const BUSY_DOWNLOAD: Duration = Duration::from_secs(5);
+/// Pieces in a row that bring nothing before a photo counts as cut off.
+const EMPTY_PIECES: u32 = 5;
 
 /// Where photos go when the shutter is released.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, Default)]
@@ -749,14 +755,14 @@ impl Camera {
     /// Press the real shutter and return the full-resolution photo.
     pub fn capture(&mut self) -> Result<Photo> {
         let started = Instant::now();
-        self.poll_events()?;
+        self.poll_events_or_busy()?;
         self.discard_pending();
 
         // wait for a previous shot to finish writing
         let t0 = Instant::now();
         while self.busy && t0.elapsed() < Duration::from_secs(3) {
             std::thread::sleep(Duration::from_millis(50));
-            self.poll_events()?;
+            self.poll_events_or_busy()?;
         }
         if self.opts.save_to == SaveTo::Computer && self.shots_left().is_some_and(|n| n < 100) {
             self.tell_free_space()?;
@@ -765,16 +771,26 @@ impl Camera {
         let manual_focus = self.prop_u32(code::FOCUS_MODE) == Some(3);
         let t_prep = started.elapsed();
         let t_rel = Instant::now();
-        self.release(!manual_focus)?;
+        let mut with_af = !manual_focus;
+        match self.release(with_af, true) {
+            // the half press says it could not focus (a camera's own code): the photo without focusing
+            // is better than none. Not for a closed lens, a low battery or a full card.
+            Err(Error::Response { code, .. }) if with_af && self.opts.shoot_on_af_fail => {
+                log::warn!("the shutter with AF was refused (0x{code:04X}); shooting without AF");
+                with_af = false;
+                self.release(false, true)?;
+            }
+            r => r?,
+        }
         let t_release = t_rel.elapsed();
         let t_wait = Instant::now();
         let exposure = self.exposure_time();
-        let wait = Duration::from_millis(if manual_focus { 6000 } else { 3000 }) + exposure;
+        let wait = Duration::from_millis(if with_af { 3000 } else { 6000 }) + exposure;
         let mut got = self.wait_for_object(wait)?;
 
-        if got.is_none() && !manual_focus && self.opts.shoot_on_af_fail {
+        if got.is_none() && with_af && self.opts.shoot_on_af_fail {
             log::warn!("no photo after AF press (probably could not focus); shooting without AF");
-            self.release(false)?;
+            self.release(false, false)?;
             got = self.wait_for_object(Duration::from_secs(6) + exposure)?;
         }
         let Some(first) = got else {
@@ -797,7 +813,7 @@ impl Camera {
         objs.extend(self.pending.drain(..));
         let t1 = Instant::now();
         while objs.len() < files && t1.elapsed() < Duration::from_millis(400) {
-            self.poll_events()?;
+            self.poll_events_or_busy()?;
             objs.extend(self.pending.drain(..));
             if objs.len() >= 2 {
                 break;
@@ -884,8 +900,31 @@ impl Camera {
         })
     }
 
-    /// Press the shutter button all the way and let go.
-    fn release(&mut self, with_af: bool) -> Result<()> {
+    /// [`Camera::poll_events`] around a shot: a camera too busy to answer has no news yet. (Giving up
+    /// there lost the photo that was just taken.)
+    fn poll_events_or_busy(&mut self) -> Result<()> {
+        match self.poll_events() {
+            Ok(_) | Err(Error::Busy) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Press the shutter button all the way and let go. `first`: no shot of this capture is under way
+    /// yet, so a photo that turns up before the full press is an older one.
+    fn release(&mut self, with_af: bool, first: bool) -> Result<()> {
+        let start = Instant::now();
+        loop {
+            match self.release_once(with_af, first) {
+                Err(Error::Busy) if start.elapsed() < BUSY_RELEASE => {
+                    std::thread::sleep(Duration::from_millis(100));
+                    self.poll_events_or_busy()?;
+                }
+                r => return r,
+            }
+        }
+    }
+
+    fn release_once(&mut self, with_af: bool, first: bool) -> Result<()> {
         if !self.info.supports(op::EOS_REMOTE_RELEASE_ON) {
             let r = self
                 .t
@@ -912,6 +951,11 @@ impl Camera {
             return Err(release_error(r.code));
         }
         let _ = self.poll_events();
+        if first {
+            // a photo of an earlier shot that arrived only now (its capture had given up): handed out as
+            // this one, the guest would get another pose, or another guest
+            self.discard_pending();
+        }
         // Full press, then let go of both stages.
         let r = self.t.transaction(
             op::EOS_REMOTE_RELEASE_ON,
@@ -933,7 +977,7 @@ impl Camera {
         let (first, longest) = self.t.event_poll_ms();
         let mut delay = first;
         loop {
-            self.poll_events()?;
+            self.poll_events_or_busy()?;
             if let Some(o) = self.pending.pop_front() {
                 return Ok(Some(o));
             }
@@ -986,6 +1030,8 @@ impl Camera {
         };
         let mut data = Vec::with_capacity(size as usize);
         let mut chunk = self.t.download_chunk().max(64 << 10);
+        let mut busy_since: Option<Instant> = None;
+        let mut empty = 0;
         match partial {
             Some(opc) => loop {
                 let off = data.len() as u32;
@@ -1010,7 +1056,15 @@ impl Camera {
                     chunk = DOWNLOAD_CHUNK;
                     continue;
                 }
+                // busy for a moment: the photo is still there, ask again
+                if r.code == rc::DEVICE_BUSY
+                    && busy_since.get_or_insert_with(Instant::now).elapsed() < BUSY_DOWNLOAD
+                {
+                    std::thread::sleep(Duration::from_millis(50));
+                    continue;
+                }
                 let r = r.check("GetPartialObject")?;
+                busy_since = None;
                 let n = r.data.len();
                 if data.is_empty() {
                     // (the whole file in one piece: no copy)
@@ -1018,9 +1072,22 @@ impl Camera {
                 } else {
                     data.extend_from_slice(&r.data);
                 }
-                if n < want as usize || n == 0 {
+                if n == want as usize {
+                    empty = 0;
+                    continue;
+                }
+                // less than asked: the end when the size is not known; else the driver or the cable cut
+                // this piece short, and the rest is asked for from where it stopped
+                if size == 0 {
                     break;
                 }
+                empty = if n == 0 { empty + 1 } else { 0 };
+                if empty >= EMPTY_PIECES {
+                    break;
+                }
+                log::warn!(
+                    "photo piece cut short ({n} of {want} bytes at {off}); asking for the rest"
+                );
             },
             None => {
                 let r = self
@@ -1037,6 +1104,14 @@ impl Camera {
         }
         if data.is_empty() {
             return Err(Error::Capture("camera sent an empty file".into()));
+        }
+        // half a photo is no photo (it would be printed with its lower part grey). A size the camera
+        // got wrong is fine as long as the JPEG has its end.
+        if (data.len() as u64) < size && data.starts_with(&[0xFF, 0xD8]) && !jpeg_ends(&data) {
+            return Err(Error::Capture(format!(
+                "the photo arrived incomplete ({} of {size} bytes)",
+                data.len()
+            )));
         }
         Ok(data)
     }
@@ -1149,6 +1224,15 @@ pub fn take_lv_jpeg(mut d: Vec<u8>) -> Option<Vec<u8>> {
     while o + 8 <= d.len() {
         let len = ptp::u32_at(&d, o) as usize;
         let ty = ptp::u32_at(&d, o + 4);
+        // the picture's record is longer than what arrived: only a part of it came (a read cut
+        // short). Shown, the lower part of the live picture was grey or garbage for a moment.
+        if matches!(ty, 1 | 11)
+            && len > 8
+            && o + len > d.len()
+            && d[o + 8..].starts_with(&[0xFF, 0xD8])
+        {
+            return None;
+        }
         if len < 8 || o + len > d.len() {
             break;
         }
@@ -1343,6 +1427,12 @@ fn match_value(def: Option<&PropDef>, allowed: &[u32], value: &str) -> Option<u3
         }
     }
     None
+}
+
+/// True when a JPEG has its end marker (the camera may pad the file after it).
+fn jpeg_ends(d: &[u8]) -> bool {
+    let end = d.iter().rposition(|b| *b != 0).map_or(0, |i| i + 1);
+    d[..end].ends_with(&[0xFF, 0xD9])
 }
 
 /// Width and height from a JPEG's SOF marker.

@@ -21,6 +21,9 @@ use std::time::Duration;
 
 use config::{Config, Connection};
 
+/// How long a headless start waits for its port.
+const PORT_WAIT: Duration = Duration::from_secs(10);
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let has = |f: &str| args.iter().any(|a| a == f);
@@ -114,14 +117,28 @@ fn main() {
     let shared = service::start(cfg.clone());
     service::watchdog(shared.clone(), has("--headless"));
     http::set_allowed_origins(&cfg.allowed_origins);
-    if let Err(e) = http::serve(shared.clone(), &cfg.bind, cfg.port) {
+    // headless: the port may still be held by the copy that is just closing (an app that restarted).
+    // Without its API this program is of no use to anyone, and keeps the camera from the next one: it
+    // ends, so whoever runs it starts it again. (It ran on for good, and the app waited for it.)
+    let headless = has("--headless");
+    let mut served = http::serve(shared.clone(), &cfg.bind, cfg.port);
+    let start = std::time::Instant::now();
+    while headless && served.is_err() && start.elapsed() < PORT_WAIT {
+        std::thread::sleep(Duration::from_millis(500));
+        served = http::serve(shared.clone(), &cfg.bind, cfg.port);
+    }
+    if let (true, Err(e)) = (headless, &served) {
+        log::error!("cannot start the HTTP API: {e}; ending (is digiCamControl or another copy of Obscura running?)");
+        std::process::exit(4);
+    }
+    if let Err(e) = served {
         log::error!(
             "cannot start the HTTP API: {e}. Is digiCamControl or another copy of Obscura running?"
         );
         shared.status.lock().unwrap().last_error = format!("HTTP API not running: {e}");
     }
 
-    if has("--headless") {
+    if headless {
         loop {
             std::thread::sleep(Duration::from_secs(3600));
         }

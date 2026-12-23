@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- A photo that arrives in short pieces (a read the driver cut off) is completed instead of handed out as half a photo; a piece answered with "busy" is asked for again (the photo was thrown away); a JPEG that stays incomplete is an error.
+- Live view: a picture of which only a part arrived is left out (it showed as a torn or grey picture).
+- Shutter: "busy" for a moment is tried again for up to 2.5 s; a half press that reports a focus error is followed by a shot without autofocus (as when no photo comes); "busy" while waiting for the photo no longer loses it.
+- A photo of an earlier shot that turns up late is never handed out as the next photo.
+- `--headless`: waits up to 10 s for its port, then ends with code 4 (it ran on without its API, holding the camera).
+- A camera that stops answering is no longer shown as `ready` (after 25 s), and a hanging link restarts the headless service after 60 s instead of 180 s when no photo is being taken.
+
 ## 0.3.0
 
 - Windows: faster camera through Windows' own camera driver, with no driver change. The transport is now `WpdPtpTransport` (`transport/wpd_ptp.rs`): Canon's PTP operations carried through the driver's MTP extension commands, with the COM calls behind a small `MtpExt` trait so the framing is unit-tested with fake drivers on every platform.

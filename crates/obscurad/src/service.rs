@@ -77,6 +77,11 @@ const CAPTURE_RUNNING_GRACE: Duration = Duration::from_secs(30);
 /// A camera call that takes longer than this means the camera link hangs (Windows' camera driver
 /// has no time limit of its own). The longest legal call is a capture with a 60 s exposure.
 const STUCK_AFTER: Duration = Duration::from_secs(180);
+/// The same while no photo is being taken and the camera was fine: live view, settings and
+/// focusing take a few seconds at the very most.
+const STUCK_AFTER_READY: Duration = Duration::from_secs(60);
+/// From here on a "ready" camera that doesn't answer is no longer shown as ready.
+const SILENT_AFTER: Duration = Duration::from_secs(25);
 
 pub enum Cmd {
     Capture(CaptureReq),
@@ -232,8 +237,18 @@ impl Shared {
     /// True when the camera thread has been inside one camera call for far too long: the link
     /// to the camera hangs (only a restart of the service frees it).
     pub fn stuck(&self) -> bool {
+        let limit = if self.status.lock().unwrap().state == State::Ready {
+            STUCK_AFTER_READY
+        } else {
+            STUCK_AFTER
+        };
+        self.silent_for() > limit
+    }
+
+    /// How long the camera thread has been inside one camera call.
+    fn silent_for(&self) -> Duration {
         let beat = Duration::from_millis(self.heartbeat.load(Ordering::Relaxed));
-        self.born.elapsed().saturating_sub(beat) > STUCK_AFTER
+        self.born.elapsed().saturating_sub(beat)
     }
 
     fn beat(&self) {
@@ -258,8 +273,19 @@ impl Shared {
     }
 
     pub fn status(&self) -> Status {
-        self.status.lock().unwrap().clone()
+        silent(self.status.lock().unwrap().clone(), self.silent_for())
     }
+}
+
+/// The status with a camera that stopped answering said so: it stayed "ready" while its link hung, so
+/// an app went on with it (and with its last live picture).
+fn silent(mut s: Status, quiet: Duration) -> Status {
+    if s.state == State::Ready && quiet > SILENT_AFTER {
+        s.state = State::Searching;
+        s.message = "The camera is not answering".into();
+        s.live_view_fps = 0.0;
+    }
+    s
 }
 
 /// Watches for a camera link that hangs inside one call (Windows' camera driver can, when the
@@ -275,7 +301,7 @@ pub fn watchdog(shared: Arc<Shared>, exit: bool) {
             }
             log::error!(
                 "the camera has not answered for {} s (camera link stuck)",
-                STUCK_AFTER.as_secs()
+                shared.silent_for().as_secs()
             );
             if exit {
                 log::error!("restarting the camera service");
@@ -1017,6 +1043,11 @@ mod tests {
         assert_eq!(e.status, 504, "{e}");
         assert!(t.elapsed() < Duration::from_secs(7));
         assert!(!sh.stuck());
+        assert_eq!(sh.status().state, State::Ready);
+        assert_eq!(
+            silent(sh.status(), Duration::from_secs(26)).state,
+            State::Searching
+        );
         let shots = sh.status().captures;
         fault::set(Fault::None);
         wait_for("ready after the hang", 20, || {
